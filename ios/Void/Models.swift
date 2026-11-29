@@ -7,13 +7,21 @@ import Foundation
 
 /// One row of the conversation list.
 struct ConversationSummary: Identifiable, Equatable {
-    let id: Data  // the contact fingerprint
+    let id: Data  // the contact's fingerprint, or a group's id
     var name: String
     var trust: TrustState
     var lastMessage: String
     var unread: Int
     /// When the last message was sent or received, for sorting and the row.
     var lastActivity: Date?
+    /// Set for a group conversation (D-035): who is in it, and whether the
+    /// user still is.
+    var group: GroupSummary? = nil
+
+    var isGroup: Bool { group != nil }
+    /// Whether the composer is open: the contact's code has not changed, or
+    /// the user is still in the group.
+    var canSend: Bool { group.map(\.isActive) ?? trust.canSend }
 }
 
 /// One message in a conversation.
@@ -29,9 +37,19 @@ struct MessageItem: Identifiable, Equatable {
     var attachment: AttachmentInfo?
     /// A transfer in progress for that file, or one that failed.
     var transfer: TransferProgress?
+    /// In a group, who wrote it (for someone else's message).
+    var author: MessageAuthor? = nil
+    /// A line about a group itself, shown centred rather than as a bubble.
+    var isNotice = false
 
     /// What the conversation list shows for this message.
     var preview: String {
+        let body = bodyPreview
+        guard let author, !isOutgoing else { return body }
+        return "\(author.name): \(body)"
+    }
+
+    private var bodyPreview: String {
         guard let attachment else { return text }
         let what: String
         if attachment.isImage {

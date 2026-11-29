@@ -75,6 +75,11 @@ struct OpenedInvite: Equatable {
 @MainActor
 final class AppState: ObservableObject {
     @Published var conversations: [ConversationSummary] = []
+    /// Group conversations (D-035), those the user left included.
+    @Published private(set) var groups: [GroupSummary] = []
+    /// The contacts the core last reported, from which — with `groups` — the
+    /// conversation list is built.
+    private var contactList: [VoidCore.ContactSummary] = []
     @Published var messagesByFingerprint: [Data: [MessageItem]] = [:]
     @Published private(set) var isOffline = true
     @Published private(set) var torStatus: TorStatus = .notStarted
@@ -209,17 +214,23 @@ final class AppState: ObservableObject {
     }
 
     private func loadStoredState() async {
-        let stored = await worker.run { core -> ([VoidCore.ContactSummary], [Data: [StoredMessage]], Bool, String) in
+        let stored = await worker.run {
+            core -> ([VoidCore.ContactSummary], [Data: [StoredMessage]], Bool, String, [GroupSummary]) in
             let contacts = core.contacts
+            let groups = core.groups
             var histories: [Data: [StoredMessage]] = [:]
             for contact in contacts {
                 histories[contact.fingerprint] = core.messages(with: contact.fingerprint)
             }
-            return (contacts, histories, core.protectionAcknowledged, core.inviteName)
+            for group in groups {
+                histories[group.id] = core.messages(with: group.id)
+            }
+            return (contacts, histories, core.protectionAcknowledged, core.inviteName, groups)
         }
         for (fingerprint, history) in stored.1 {
             applyHistory(history, for: fingerprint)
         }
+        groups = stored.4
         applyContacts(stored.0)
         if stored.2 {
             protectionAcknowledged = true
@@ -247,12 +258,16 @@ final class AppState: ObservableObject {
             let callEvents = core.takeCallEvents()
 
             var changed = Set<Data>()
+            var groups: [GroupSummary]?
             switch outcome {
             case .retrieved(let messages):
                 changed.formUnion(messages.map(\.fingerprint))
+                // A group may have been made, renamed, or changed members.
+                groups = core.groups
             case .deposited, .refused:
                 // A message may just have moved to "Sent".
                 changed.formUnion(core.contacts.map(\.fingerprint))
+                changed.formUnion(core.groups.map(\.id))
             default:
                 break
             }
@@ -276,6 +291,7 @@ final class AppState: ObservableObject {
                 contactEvents: contactEvents,
                 callEvents: callEvents,
                 contacts: contacts,
+                groups: groups,
                 histories: histories,
                 inviteUploads: uploads
             )
@@ -288,6 +304,7 @@ final class AppState: ObservableObject {
         let contactEvents: [ContactEvent]
         let callEvents: [CallEvent]
         let contacts: [VoidCore.ContactSummary]?
+        let groups: [GroupSummary]?
         let histories: [Data: [StoredMessage]]
         let inviteUploads: [Data: Int?]
     }
@@ -298,6 +315,10 @@ final class AppState: ObservableObject {
             scheduleReconnect()
         } else {
             reconnectDelay = 5
+        }
+        if let groups = update.groups, groups != self.groups {
+            self.groups = groups
+            rebuildConversations()
         }
         for (fingerprint, history) in update.histories {
             applyHistory(history, for: fingerprint)
@@ -325,7 +346,14 @@ final class AppState: ObservableObject {
     }
 
     private func applyContacts(_ contacts: [VoidCore.ContactSummary]) {
-        conversations = contacts.map { contact in
+        contactList = contacts
+        rebuildConversations()
+    }
+
+    /// The conversation list: every contact, then every group, most recent
+    /// first.
+    private func rebuildConversations() {
+        let people = contactList.map { contact in
             let existing = conversations.first { $0.id == contact.fingerprint }
             let last = messagesByFingerprint[contact.fingerprint]?.last
             return ConversationSummary(
@@ -337,7 +365,28 @@ final class AppState: ObservableObject {
                 lastActivity: last?.timestamp ?? existing?.lastActivity
             )
         }
+        let rooms = groups.map { group in
+            let existing = conversations.first { $0.id == group.id }
+            let last = messagesByFingerprint[group.id]?.last
+            return ConversationSummary(
+                id: group.id,
+                name: Self.title(of: group),
+                trust: .unverified,
+                lastMessage: last?.preview ?? existing?.lastMessage ?? "",
+                unread: existing?.unread ?? 0,
+                lastActivity: last?.timestamp ?? existing?.lastActivity,
+                group: group
+            )
+        }
+        conversations = people + rooms
         sortConversations()
+    }
+
+    /// A group's name, or — for one made without a name — who is in it.
+    static func title(of group: GroupSummary) -> String {
+        if !group.name.isEmpty { return group.name }
+        let others = group.members.filter { $0.name != "You" }.map(\.name)
+        return others.isEmpty ? "Group" : others.joined(separator: ", ")
     }
 
     /// Most recent first; contacts with no messages yet, by name, after.
@@ -362,7 +411,9 @@ final class AppState: ObservableObject {
                 delivery: message.delivery,
                 timestamp: message.timestamp,
                 attachment: message.attachment,
-                transfer: message.attachment.flatMap { downloads[$0.id] }
+                transfer: message.attachment.flatMap { downloads[$0.id] },
+                author: message.author,
+                isNotice: message.isNotice
             )
         }
         messagesByFingerprint[fingerprint] = items
@@ -931,6 +982,59 @@ final class AppState: ObservableObject {
             CoreThread.detach(name: "app.void.attachment-export", qos: .userInitiated) {
                 let written = (try? core.exportAttachment(id: attachment.id, to: url)) != nil
                 continuation.resume(returning: written ? url : nil)
+            }
+        }
+    }
+
+    // MARK: Groups (D-035)
+
+    /// Make a group with `members`, all contacts. Calls `opened` with its id
+    /// once it exists, so the screen can go straight to it.
+    func createGroup(name: String, members: [Data], opened: @escaping (Data) -> Void) {
+        Task {
+            do {
+                let (id, groups, history) = try await worker.attempt {
+                    core -> (Data, [GroupSummary], [StoredMessage]) in
+                    let id = try core.createGroup(name: name, members: members, now: Clock.nowSeconds)
+                    return (id, core.groups, core.messages(with: id))
+                }
+                self.groups = groups
+                applyHistory(history, for: id)
+                rebuildConversations()
+                opened(id)
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Set who is in a group the user made: everyone but the user.
+    func setGroupMembers(_ id: Data, members: [Data]) {
+        groupChange(id) { try $0.setGroupMembers(id, members: members, now: Clock.nowSeconds) }
+    }
+
+    func renameGroup(_ id: Data, to name: String) {
+        groupChange(id) { try $0.renameGroup(id, to: name, now: Clock.nowSeconds) }
+    }
+
+    /// Leave a group; for the user who made it, close it for everyone.
+    func leaveGroup(_ id: Data) {
+        groupChange(id) { try $0.leaveGroup(id, now: Clock.nowSeconds) }
+    }
+
+    private func groupChange(_ id: Data, _ change: @escaping @Sendable (VoidCore) throws -> Void) {
+        Task {
+            do {
+                let (groups, history) = try await worker.attempt {
+                    core -> ([GroupSummary], [StoredMessage]) in
+                    try change(core)
+                    return (core.groups, core.messages(with: id))
+                }
+                self.groups = groups
+                applyHistory(history, for: id)
+                rebuildConversations()
+            } catch {
+                lastError = error.localizedDescription
             }
         }
     }

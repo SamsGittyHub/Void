@@ -11,7 +11,7 @@
 //! before anything is encrypted — so that no future code path can route around
 //! it. A UI that forgot to grey out the send button still cannot send.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use void_crypto::{rand, Zeroize};
@@ -28,12 +28,17 @@ use void_proto::record::{self, Reassembler, Record, RecordKind, RECORD_SIZE};
 use void_proto::wire::{Reader, Writer};
 use void_relay::protocol::{Delivery, Frame, FrameType, Retrieve};
 use void_store::db::{Kind, Store};
-use void_store::model::{Contact, DeliveryState, Direction, Settings, StoredMessage, TrustState};
+use void_store::model::{
+    Contact, DeliveryState, Direction, Group, Settings, StoredMessage, TrustState,
+};
 use void_store::retention::{effective_expiry, RetentionPolicy};
 
 use crate::scheduler::{Action, Scheduler};
 use crate::transport::{Transport, TransportKind};
 use crate::{ClientError, ClientResult};
+
+#[path = "engine_groups.rs"]
+mod groups;
 
 /// One conversation.
 ///
@@ -97,6 +102,8 @@ struct Persisted {
     outgoing_messages: BTreeMap<u64, u64>,
     /// Invitation id → its `Kind::Invite` record id.
     invites: BTreeMap<QueueId, u64>,
+    /// Group id → its `Kind::Group` record id.
+    groups: BTreeMap<[u8; 32], u64>,
     /// Fragments of messages still arriving → their `Kind::Inbox` record ids.
     inbox: BTreeMap<(FragmentSource, u64), Vec<u64>>,
     /// Whether an inbox write is waiting for a flush. Fragments are written
@@ -124,6 +131,7 @@ impl Persisted {
             queues: BTreeMap::new(),
             outgoing_messages: BTreeMap::new(),
             invites: BTreeMap::new(),
+            groups: BTreeMap::new(),
             inbox: BTreeMap::new(),
             inbox_dirty: false,
         }
@@ -591,6 +599,12 @@ pub struct Engine {
     calls: BTreeMap<[u8; 32], ActiveCall>,
     /// Call events waiting for the platform layer to collect.
     call_events: Vec<CallEvent>,
+    /// Group conversations (D-035), by group id.
+    groups: BTreeMap<[u8; 32], Group>,
+    /// Group posts already received this run, so a second copy — the
+    /// author's and the admin's forwarded one — is shown once. After a
+    /// restart the stored history answers the same question.
+    seen_posts: BTreeSet<[u8; 16]>,
 }
 
 impl Engine {
@@ -625,6 +639,8 @@ impl Engine {
             persisted: None,
             calls: BTreeMap::new(),
             call_events: Vec::new(),
+            groups: BTreeMap::new(),
+            seen_posts: BTreeSet::new(),
         })
     }
 
@@ -786,18 +802,27 @@ impl Engine {
             invite_ids.insert(id, r.id);
             pending_invites.insert(id, invite);
         }
+        let mut group_ids = BTreeMap::new();
+        let mut groups = BTreeMap::new();
+        for r in store.list(Kind::Group).map_err(|_| ClientError::Storage)? {
+            let group = Group::decode(&r.payload).map_err(|_| ClientError::Storage)?;
+            group_ids.insert(group.id, r.id);
+            groups.insert(group.id, group);
+        }
         let inbox = store.list(Kind::Inbox).map_err(|_| ClientError::Storage)?;
 
         let mut engine = Engine::new(identity, settings, transport, mode, now_ms)?;
         engine.sessions = sessions;
         engine.outbox = outbox;
         engine.pending_invites = pending_invites;
+        engine.groups = groups;
         let mut persisted = Persisted::new(store, settings_id);
         persisted.contacts = contact_ids;
         persisted.sessions = session_ids;
         persisted.queues = queue_ids;
         persisted.outgoing_messages = outgoing_messages;
         persisted.invites = invite_ids;
+        persisted.groups = group_ids;
         engine.persisted = Some(persisted);
 
         engine.refeed_inbox(inbox, now_ms);
@@ -846,6 +871,8 @@ impl Engine {
         // Calls hold media secrets, and a pending event can hold a copy.
         self.calls.clear();
         self.call_events.clear();
+        self.groups.clear();
+        self.seen_posts.clear();
         // The identity's secret keys are what would let this process go on
         // acting as the user. Replacing them drops the real ones, which wipe
         // themselves; the stand-in is derived from fixed zero seeds and belongs
@@ -1872,6 +1899,13 @@ impl Engine {
     /// transmission happens on the scheduler's constant-rate tick, so that the
     /// act of pressing send is not visible in the traffic timing.
     pub fn send(&mut self, fingerprint: &[u8; 32], text: &str, now: u64) -> ClientResult<u64> {
+        if self.is_group(fingerprint) {
+            return self.send_group_post(
+                fingerprint,
+                void_proto::group::PostContent::Text(text.to_string()),
+                now,
+            );
+        }
         let session = self
             .sessions
             .get_mut(fingerprint)
@@ -1924,6 +1958,13 @@ impl Engine {
         attachment: Attachment,
         now: u64,
     ) -> ClientResult<u64> {
+        if self.is_group(fingerprint) {
+            return self.send_group_post(
+                fingerprint,
+                void_proto::group::PostContent::Attachment(attachment),
+                now,
+            );
+        }
         let session = self
             .sessions
             .get_mut(fingerprint)
@@ -2251,6 +2292,17 @@ impl Engine {
             return;
         }
         if let Some(record_id) = persisted.outgoing_messages.remove(&message_id) {
+            // A group message goes out as one copy per member, each under its
+            // own message id but all for one stored record: "Sent" once the
+            // last of them has landed.
+            if persisted
+                .outgoing_messages
+                .values()
+                .any(|r| *r == record_id)
+            {
+                let _ = persisted.store.flush();
+                return;
+            }
             if let Ok(Some(record)) = persisted.store.get(record_id) {
                 if let Ok(mut msg) = StoredMessage::decode(&record.payload) {
                     msg.delivery = DeliveryState::Deposited;
@@ -2480,6 +2532,7 @@ impl Engine {
                     contact_fingerprint: *fingerprint,
                     text,
                     attachment: None,
+                    author: None,
                 }))
             }
             Some(Content::Attachment(attachment)) => {
@@ -2496,7 +2549,11 @@ impl Engine {
                     contact_fingerprint: *fingerprint,
                     text: caption,
                     attachment: Some(attachment),
+                    author: None,
                 }))
+            }
+            Some(Content::Group(message)) => {
+                self.receive_group_message(*fingerprint, message, now_ms / 1000)
             }
             Some(Content::Call(signal)) => {
                 // Signalling is never stored as a message and never shown in a
@@ -2812,6 +2869,8 @@ impl Engine {
                 Direction::Incoming => DeliveryState::Received,
             },
             attachment: None,
+            group_post: None,
+            notice: false,
         }
     }
 
@@ -2878,6 +2937,11 @@ pub struct ReceivedMessage {
     /// opens it. Stored with the message, so the platform can fetch it later
     /// through [`Engine::attachment`].
     pub attachment: Option<Attachment>,
+    /// For a group post, who wrote it; `contact_fingerprint` is then the
+    /// group's id (D-035). `None` for a one-to-one message, and for a notice
+    /// about a group — a member added, the group renamed — which carries
+    /// the group's id too.
+    pub author: Option<[u8; 32]>,
 }
 
 /// A call this engine is party to.

@@ -15,6 +15,7 @@
 
 use void_crypto::Zeroize;
 use void_proto::attachment::Attachment;
+use void_proto::group::Member;
 use void_proto::identity::IdentityPublic;
 use void_proto::wire::{Reader, Writer};
 
@@ -293,7 +294,26 @@ pub struct StoredMessage {
     /// copy on disk back into the file, so destroying this record — or the
     /// vault key under the whole database — destroys the file with it.
     pub attachment: Option<Attachment>,
+    /// For a message in a group (D-035), where `contact_fingerprint` is the
+    /// group's id: who wrote it and the post id its copies share.
+    pub group_post: Option<GroupPost>,
+    /// A line about the conversation itself — "Ada added Cal" — rather than
+    /// something anyone said.
+    pub notice: bool,
 }
+
+/// Who wrote a group message, and which post it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GroupPost {
+    /// The author's fingerprint: ours, for a message we sent.
+    pub author: [u8; 32],
+    /// Shared by every copy of the post, so a second copy is recognised.
+    pub id: [u8; 16],
+}
+
+const TRAILER_ATTACHMENT: u8 = 1;
+const TRAILER_GROUP_POST: u8 = 2;
+const TRAILER_NOTICE: u8 = 3;
 
 impl Drop for StoredMessage {
     fn drop(&mut self) {
@@ -319,8 +339,8 @@ impl Drop for StoredMessage {
 impl StoredMessage {
     /// Encode for storage.
     ///
-    /// A message with no attachment encodes exactly as it did before
-    /// attachments existed; one with an attachment appends it, so records
+    /// A plain message encodes exactly as it did before attachments and
+    /// groups existed; each of those appends a tagged trailer, so records
     /// written by an older build still decode.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -335,8 +355,14 @@ impl StoredMessage {
             .bytes32(self.body.as_bytes());
         if let Some(attachment) = &self.attachment {
             let mut encoded = attachment.encode();
-            w.u8(1).bytes32(&encoded);
+            w.u8(TRAILER_ATTACHMENT).bytes32(&encoded);
             encoded.zeroize();
+        }
+        if let Some(post) = &self.group_post {
+            w.u8(TRAILER_GROUP_POST).raw(&post.author).raw(&post.id);
+        }
+        if self.notice {
+            w.u8(TRAILER_NOTICE);
         }
         w.finish()
     }
@@ -355,17 +381,36 @@ impl StoredMessage {
         let body = r
             .bytes32_max(1024 * 1024)
             .map_err(|_| StoreError::Corrupt)?;
-        let attachment = if r.remaining() == 0 {
-            None
-        } else {
-            match r.u8().map_err(|_| StoreError::Corrupt)? {
-                1 => Some(
-                    Attachment::decode(r.bytes32_max(16 * 1024).map_err(|_| StoreError::Corrupt)?)
+        let mut attachment = None;
+        let mut group_post = None;
+        let mut notice = false;
+        let mut last_tag = 0u8;
+        while r.remaining() > 0 {
+            // Trailers come in tag order, each at most once.
+            let tag = r.u8().map_err(|_| StoreError::Corrupt)?;
+            if tag <= last_tag {
+                return Err(StoreError::Corrupt);
+            }
+            last_tag = tag;
+            match tag {
+                TRAILER_ATTACHMENT => {
+                    attachment = Some(
+                        Attachment::decode(
+                            r.bytes32_max(16 * 1024).map_err(|_| StoreError::Corrupt)?,
+                        )
                         .map_err(|_| StoreError::Corrupt)?,
-                ),
+                    );
+                }
+                TRAILER_GROUP_POST => {
+                    group_post = Some(GroupPost {
+                        author: r.array::<32>().map_err(|_| StoreError::Corrupt)?,
+                        id: r.array::<16>().map_err(|_| StoreError::Corrupt)?,
+                    });
+                }
+                TRAILER_NOTICE => notice = true,
                 _ => return Err(StoreError::Corrupt),
             }
-        };
+        }
         r.finish().map_err(|_| StoreError::Corrupt)?;
         Ok(StoredMessage {
             contact_fingerprint,
@@ -374,6 +419,88 @@ impl StoredMessage {
             body: String::from_utf8(body.to_vec()).map_err(|_| StoreError::Corrupt)?,
             delivery,
             attachment,
+            group_post,
+            notice,
+        })
+    }
+}
+
+/// A group conversation (D-035), as this device knows it.
+///
+/// Its messages are stored like any others, under the group's id where a
+/// one-to-one message has the contact's fingerprint.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Group {
+    /// The group's id, chosen by its admin.
+    pub id: [u8; 32],
+    /// The group's name.
+    pub name: String,
+    /// The member who made it, and the only one who changes who is in it.
+    pub admin: [u8; 32],
+    /// The epoch of the last state applied.
+    pub epoch: u64,
+    /// Every member, the admin and this device's user included while they
+    /// belong.
+    pub members: Vec<Member>,
+    /// Whether this device's user is still in it. A group they left, were
+    /// removed from, or that was closed keeps its history but sends nothing.
+    pub active: bool,
+    /// Unix seconds when this device learned of it.
+    pub created_at: u64,
+}
+
+impl Group {
+    /// Is `fingerprint` a member?
+    #[must_use]
+    pub fn has_member(&self, fingerprint: &[u8; 32]) -> bool {
+        self.members.iter().any(|m| &m.fingerprint == fingerprint)
+    }
+
+    /// Encode for storage.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.raw(&self.id)
+            .bytes16(self.name.as_bytes())
+            .raw(&self.admin)
+            .u64(self.epoch)
+            .u8(u8::from(self.active))
+            .u64(self.created_at)
+            .u8(u8::try_from(self.members.len()).unwrap_or(u8::MAX));
+        for m in &self.members {
+            w.raw(&m.fingerprint).bytes16(m.name.as_bytes());
+        }
+        w.finish()
+    }
+
+    /// Decode from storage.
+    pub fn decode(bytes: &[u8]) -> StoreResult<Group> {
+        let c = |_| StoreError::Corrupt;
+        let mut r = Reader::new(bytes);
+        let id = r.array::<32>().map_err(c)?;
+        let name =
+            String::from_utf8(r.bytes16().map_err(c)?.to_vec()).map_err(|_| StoreError::Corrupt)?;
+        let admin = r.array::<32>().map_err(c)?;
+        let epoch = r.u64().map_err(c)?;
+        let active = r.u8().map_err(c)? != 0;
+        let created_at = r.u64().map_err(c)?;
+        let count = r.u8().map_err(c)?;
+        let mut members = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let fingerprint = r.array::<32>().map_err(c)?;
+            let name = String::from_utf8(r.bytes16().map_err(c)?.to_vec())
+                .map_err(|_| StoreError::Corrupt)?;
+            members.push(Member { fingerprint, name });
+        }
+        r.finish().map_err(c)?;
+        Ok(Group {
+            id,
+            name,
+            admin,
+            epoch,
+            members,
+            active,
+            created_at,
         })
     }
 }
@@ -587,6 +714,8 @@ mod tests {
             body: "hello \u{1F600}".to_string(),
             delivery: DeliveryState::Queued,
             attachment: None,
+            group_post: None,
+            notice: false,
         };
         let enc = m.encode();
         let decoded = StoredMessage::decode(&enc).unwrap();
@@ -617,6 +746,8 @@ mod tests {
             body: "the plan".to_string(),
             delivery: DeliveryState::Received,
             attachment: Some(attachment.clone()),
+            group_post: None,
+            notice: false,
         };
         let decoded = StoredMessage::decode(&with.encode()).unwrap();
         assert_eq!(decoded.attachment.as_ref(), Some(&attachment));
@@ -632,6 +763,50 @@ mod tests {
             StoredMessage::decode(&junk).is_err(),
             "an unknown trailer is corruption"
         );
+    }
+
+    #[test]
+    fn group_messages_and_groups_roundtrip() {
+        let m = StoredMessage {
+            contact_fingerprint: [3u8; 32],
+            direction: Direction::Incoming,
+            timestamp: 7,
+            body: "hi all".to_string(),
+            delivery: DeliveryState::Received,
+            attachment: None,
+            group_post: Some(GroupPost {
+                author: [4u8; 32],
+                id: [5u8; 16],
+            }),
+            notice: false,
+        };
+        assert_eq!(StoredMessage::decode(&m.encode()).unwrap(), m);
+        let mut n = m.clone();
+        n.group_post = None;
+        n.notice = true;
+        assert_eq!(StoredMessage::decode(&n.encode()).unwrap(), n);
+
+        let g = Group {
+            id: [1u8; 32],
+            name: "Trip".to_string(),
+            admin: [2u8; 32],
+            epoch: 4,
+            members: vec![
+                Member {
+                    fingerprint: [2u8; 32],
+                    name: "Ada".to_string(),
+                },
+                Member {
+                    fingerprint: [6u8; 32],
+                    name: String::new(),
+                },
+            ],
+            active: true,
+            created_at: 99,
+        };
+        assert_eq!(Group::decode(&g.encode()).unwrap(), g);
+        assert!(g.has_member(&[6u8; 32]));
+        assert!(Group::decode(&g.encode()[..40]).is_err());
     }
 
     #[test]

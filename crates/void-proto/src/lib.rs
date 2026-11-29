@@ -48,6 +48,7 @@ pub mod call;
 pub mod content;
 pub mod envelope;
 pub mod fingerprint;
+pub mod group;
 pub mod handshake;
 pub mod identity;
 pub mod invite;

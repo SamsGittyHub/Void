@@ -21,6 +21,7 @@ struct ConversationListView: View {
     @EnvironmentObject var state: AppState
     @State private var search = ""
     @State private var path: [Data] = []
+    @State private var showingNewGroup = false
 
     private var emptyStateDescription: String {
         "Void has no directory and no way to look people up. You start a conversation by "
@@ -61,6 +62,17 @@ struct ConversationListView: View {
                 ConversationView(fingerprint: id)
             }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showingNewGroup = true
+                    } label: {
+                        Image(systemName: "person.3")
+                            .fontWeight(.semibold)
+                    }
+                    .disabled(state.conversations.allSatisfy(\.isGroup))
+                    .accessibilityLabel("New group")
+                    .accessibilityIdentifier("newGroupButton")
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         state.showingNewContact = true
@@ -71,6 +83,13 @@ struct ConversationListView: View {
                     .accessibilityLabel("Add contact")
                     .accessibilityIdentifier("addContactButton")
                 }
+            }
+            .sheet(isPresented: $showingNewGroup) {
+                NewGroupView { id in
+                    showingNewGroup = false
+                    path = [id]
+                }
+                .environmentObject(state)
             }
             .overlay {
                 if state.conversations.isEmpty {
@@ -168,13 +187,21 @@ private struct ConversationRow: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            Avatar(name: conversation.name, fingerprint: conversation.id, size: 52)
+            if conversation.isGroup {
+                GroupAvatar(id: conversation.id, size: 52)
+            } else {
+                Avatar(name: conversation.name, fingerprint: conversation.id, size: 52)
+            }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(conversation.name.isEmpty ? "Unnamed contact" : conversation.name)
                         .font(.headline)
                         .lineLimit(1)
-                    TrustBadge(trust: conversation.trust)
+                    if let group = conversation.group {
+                        GroupBadge(group: group)
+                    } else {
+                        TrustBadge(trust: conversation.trust)
+                    }
                     Spacer(minLength: 4)
                     if let last = conversation.lastActivity {
                         Text(Format.listTime(last))
@@ -204,7 +231,7 @@ private struct ConversationRow: View {
         // decorative image they have to hunt for.
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
-            "\(conversation.name). \(conversation.trust.statusLine). \(conversation.lastMessage)"
+            "\(conversation.name). \(conversation.group.map(GroupBadge.describe) ?? conversation.trust.statusLine). \(conversation.lastMessage)"
                 + (conversation.unread > 0 ? ". \(conversation.unread) unread" : "")
         )
     }
@@ -227,6 +254,7 @@ struct ConversationView: View {
     @State private var outgoing: OutgoingChoice?
     @State private var viewingImage: ViewedImage?
     @State private var viewingFile: AttachmentInfo?
+    @State private var showingGroup = false
     @FocusState private var composing: Bool
 
     private struct OutgoingChoice: Identifiable {
@@ -251,14 +279,21 @@ struct ConversationView: View {
     }
 
     private var trust: TrustState { conversation?.trust ?? .unverified }
+    private var group: GroupSummary? { conversation?.group }
+
+    private var subtitle: String {
+        guard let group else { return trust.statusLine }
+        return GroupBadge.describe(group)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            if trust != .verified {
+            if group == nil, trust != .verified {
                 trustBanner
             }
             MessageList(
                 fingerprint: fingerprint,
+                isGroup: group != nil,
                 messages: state.items(for: fingerprint),
                 onOpenImage: { viewingImage = ViewedImage(attachment: $0, image: $1) },
                 onOpenFile: { viewingFile = $0 }
@@ -266,8 +301,10 @@ struct ConversationView: View {
             // FR-DISC-05: a changed key blocks messaging. The composer is
             // *replaced*, not disabled — a greyed-out text field invites the
             // user to look for a way around it, and there must not be one.
-            if trust.canSend {
+            if conversation?.canSend ?? trust.canSend {
                 composer
+            } else if group != nil {
+                closedGroupComposer
             } else {
                 blockedComposer
             }
@@ -277,38 +314,56 @@ struct ConversationView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Button {
-                    showingDetails = true
+                    if group != nil {
+                        showingGroup = true
+                    } else {
+                        showingDetails = true
+                    }
                 } label: {
                     HStack(spacing: 10) {
-                        Avatar(name: name, fingerprint: fingerprint, size: 32)
+                        if group != nil {
+                            GroupAvatar(id: fingerprint, size: 32)
+                        } else {
+                            Avatar(name: name, fingerprint: fingerprint, size: 32)
+                        }
                         VStack(alignment: .leading, spacing: 0) {
                             Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                            Text(trust.statusLine)
+                                .lineLimit(1)
+                            Text(subtitle)
                                 .font(.caption2)
-                                .foregroundStyle(trust == .keyChanged ? Theme.warning : .secondary)
+                                .foregroundStyle(group == nil && trust == .keyChanged ? Theme.warning : .secondary)
                         }
                     }
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(name). \(trust.statusLine). Contact details")
+                .accessibilityLabel("\(name). \(subtitle). \(group == nil ? "Contact details" : "Group details")")
+                .accessibilityIdentifier("conversationTitle")
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    state.requestCall(to: fingerprint, video: true)
-                } label: {
-                    Image(systemName: "video")
+                // Calls are between two people (D-024): a group has none.
+                if group == nil {
+                    Button {
+                        state.requestCall(to: fingerprint, video: true)
+                    } label: {
+                        Image(systemName: "video")
+                    }
+                    .disabled(!trust.canSend)
+                    .accessibilityLabel("Video call")
+                    .accessibilityIdentifier("videoCallButton")
+                    Button {
+                        state.requestCall(to: fingerprint)
+                    } label: {
+                        Image(systemName: "phone")
+                    }
+                    .disabled(!trust.canSend)
+                    .accessibilityLabel("Call")
+                    .accessibilityIdentifier("callButton")
                 }
-                .disabled(!trust.canSend)
-                .accessibilityLabel("Video call")
-                .accessibilityIdentifier("videoCallButton")
-                Button {
-                    state.requestCall(to: fingerprint)
-                } label: {
-                    Image(systemName: "phone")
-                }
-                .disabled(!trust.canSend)
-                .accessibilityLabel("Call")
-                .accessibilityIdentifier("callButton")
+            }
+        }
+        .sheet(isPresented: $showingGroup) {
+            if let group {
+                GroupDetailsView(group: group).environmentObject(state)
             }
         }
         .onAppear { state.openConversation(fingerprint) }
@@ -371,7 +426,8 @@ struct ConversationView: View {
         }
         .sheet(item: $outgoing) { choice in
             SendAttachmentSheet(
-                file: choice.file, isPhoto: choice.isPhoto, contactName: name,
+                file: choice.file, isPhoto: choice.isPhoto,
+                contactName: group == nil ? name : "the group",
                 onSend: { state.sendFile($0, to: fingerprint) },
                 onCancel: { TempFiles.remove(choice.file.url) }
             )
@@ -530,6 +586,17 @@ struct ConversationView: View {
         }
     #endif
 
+    private var closedGroupComposer: some View {
+        Text("You're no longer in this group. Its messages stay here until they expire.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(16)
+            .background(.bar)
+            .accessibilityIdentifier("groupClosed")
+    }
+
     private var blockedComposer: some View {
         VStack(spacing: 8) {
             Label("Messaging is paused", systemImage: "hand.raised.fill")
@@ -554,6 +621,7 @@ struct ConversationView: View {
 /// The messages, grouped by day and by sender, kept scrolled to the newest.
 private struct MessageList: View {
     let fingerprint: Data
+    var isGroup = false
     let messages: [MessageItem]
     var onOpenImage: (AttachmentInfo, UIImage) -> Void
     var onOpenFile: (AttachmentInfo) -> Void
@@ -572,18 +640,25 @@ private struct MessageList: View {
                                 .padding(.vertical, 12)
                                 .frame(maxWidth: .infinity)
                         }
-                        let continues = next.map { $0.isOutgoing == message.isOutgoing
-                            && $0.timestamp.timeIntervalSince(message.timestamp) < 120 } ?? false
-                        MessageBubble(
-                            message: message,
-                            fingerprint: fingerprint,
-                            showsFooter: !continues,
-                            onOpenImage: onOpenImage,
-                            onOpenFile: onOpenFile
-                        )
-                        .padding(.top, previous.map { $0.isOutgoing != message.isOutgoing } ?? false ? 10 : 0)
-                        .id(message.id)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        if message.isNotice {
+                            NoticeLine(text: message.text)
+                                .id(message.id)
+                        } else {
+                            let continues = next.map { Self.sameSpeaker($0, message)
+                                && $0.timestamp.timeIntervalSince(message.timestamp) < 120 } ?? false
+                            let newSpeaker = previous.map { !Self.sameSpeaker($0, message) } ?? true
+                            MessageBubble(
+                                message: message,
+                                fingerprint: fingerprint,
+                                showsFooter: !continues,
+                                showsAuthor: isGroup && !message.isOutgoing && newSpeaker,
+                                onOpenImage: onOpenImage,
+                                onOpenFile: onOpenFile
+                            )
+                            .padding(.top, newSpeaker && previous != nil ? 10 : 0)
+                            .id(message.id)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
                 }
                 .padding(.horizontal, 12)
@@ -591,6 +666,7 @@ private struct MessageList: View {
                 .animation(.spring(response: 0.35, dampingFraction: 0.85), value: messages.map(\.id))
             }
             .scrollDismissesKeyboard(.interactively)
+            .accessibilityIdentifier("messageList")
             .onAppear {
                 if let last = messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
             }
@@ -602,10 +678,38 @@ private struct MessageList: View {
     }
 }
 
+extension MessageList {
+    /// Two messages from the same person: both ours, or both from the same
+    /// author — in a one-to-one conversation, both theirs. A notice is
+    /// nobody's.
+    static func sameSpeaker(_ a: MessageItem, _ b: MessageItem) -> Bool {
+        !a.isNotice && !b.isNotice && a.isOutgoing == b.isOutgoing
+            && a.author?.fingerprint == b.author?.fingerprint
+    }
+}
+
+/// A line about the group itself: "Ada added Cal".
+private struct NoticeLine: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Color(.secondarySystemBackground)))
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+    }
+}
+
 private struct MessageBubble: View {
     let message: MessageItem
     let fingerprint: Data
     let showsFooter: Bool
+    var showsAuthor = false
     var onOpenImage: (AttachmentInfo, UIImage) -> Void
     var onOpenFile: (AttachmentInfo) -> Void
 
@@ -617,6 +721,13 @@ private struct MessageBubble: View {
         HStack(alignment: .bottom) {
             if message.isOutgoing { Spacer(minLength: 56) }
             VStack(alignment: message.isOutgoing ? .trailing : .leading, spacing: 3) {
+                if showsAuthor, let author = message.author {
+                    Text(author.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.avatarColors(for: author.fingerprint)[1])
+                        .padding(.horizontal, 10)
+                        .accessibilityHidden(true)
+                }
                 content
                 if showsFooter {
                     footer
@@ -658,7 +769,7 @@ private struct MessageBubble: View {
                 .clipShape(shape)
                 .textSelection(.enabled)
                 .accessibilityLabel(
-                    (message.isOutgoing ? "You said: " : "They said: ") + message.text
+                    (message.isOutgoing ? "You said: " : "\(message.author?.name ?? "They") said: ") + message.text
                         + (message.delivery.label.isEmpty ? "" : ". \(message.delivery.label)"))
         }
     }
