@@ -25,12 +25,14 @@ use alloc::vec::Vec;
 
 use crate::attachment::Attachment;
 use crate::call::CallSignal;
+use crate::group::GroupMessage;
 use crate::{ProtoError, Result};
 
 /// The kind byte prefixed to every ratchet plaintext.
 const KIND_TEXT: u8 = 1;
 const KIND_CALL: u8 = 2;
 const KIND_ATTACHMENT: u8 = 3;
+const KIND_GROUP: u8 = 4;
 
 /// A decrypted message's contents.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -42,6 +44,9 @@ pub enum Content {
     /// A file, by reference: where its sealed blob is parked on the relay and
     /// the key that opens it (`crate::attachment`, D-032).
     Attachment(Attachment),
+    /// Something for a group: its state, a post, or a member leaving
+    /// (`crate::group`, D-035).
+    Group(GroupMessage),
 }
 
 impl Content {
@@ -62,6 +67,10 @@ impl Content {
                 out.push(KIND_ATTACHMENT);
                 out.extend_from_slice(&attachment.encode());
             }
+            Content::Group(message) => {
+                out.push(KIND_GROUP);
+                out.extend_from_slice(&message.encode());
+            }
         }
         out
     }
@@ -81,6 +90,7 @@ impl Content {
             }
             KIND_CALL => Ok(Content::Call(CallSignal::decode(body)?)),
             KIND_ATTACHMENT => Ok(Content::Attachment(Attachment::decode(body)?)),
+            KIND_GROUP => Ok(Content::Group(GroupMessage::decode(body)?)),
             _ => Err(ProtoError::Malformed),
         }
     }

@@ -334,6 +334,7 @@ struct KeyStorageView: View {
 /// here and not only during onboarding.
 struct SecurityHomeView: View {
     @EnvironmentObject var state: AppState
+    @AppStorage(Appearance.storageKey) private var appearance: Appearance = .system
 
     var body: some View {
         List {
@@ -343,22 +344,22 @@ struct SecurityHomeView: View {
                         .padding(.top, 10)
                     Text("Your security code")
                         .font(.headline)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Theme.heroText)
                     Text(state.fingerprintWords)
                         .font(.callout.monospaced().weight(.medium))
-                        .foregroundStyle(.white.opacity(0.9))
+                        .foregroundStyle(Theme.heroText.opacity(0.9))
                         .multilineTextAlignment(.center)
                         .textSelection(.enabled)
                         .accessibilityLabel(spelled(state.fingerprintWords))
                     Text("Read this to someone when you compare codes in person. It is yours alone.")
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(Theme.heroText.opacity(0.65))
                         .multilineTextAlignment(.center)
                         .padding(.bottom, 12)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 8)
-                .listRowBackground(Theme.callBackground)
+                .listRowBackground(Theme.heroBackground)
             }
 
             Section {
@@ -393,6 +394,16 @@ struct SecurityHomeView: View {
                         icon: "checkmark.shield", tint: Theme.accent,
                         title: "What Void protects, and what it doesn't", detail: nil)
                 }
+            }
+
+            Section("Appearance") {
+                Picker("Appearance", selection: $appearance) {
+                    ForEach(Appearance.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("appearancePicker")
             }
 
             Section("About") {

@@ -652,3 +652,37 @@ fn an_attachment_and_its_key_survive_a_restart_at_both_ends() {
     let _ = std::fs::remove_file(&alice_path);
     let _ = std::fs::remove_file(&bob_path);
 }
+
+#[test]
+fn a_group_and_its_history_survive_a_restart() {
+    let path = temp_db_path("group-persists");
+    let vault = SoftwareVault::from_raw([25u8; 32]);
+    let relay = relay();
+    let clock = Arc::new(Mutex::new(1_000_000u64));
+
+    let mut alice = persisted_bob(&path, &vault, &relay, &clock);
+    let mut bob_engine = bob(Arc::clone(&relay), Arc::clone(&clock));
+    let (bundle, _) = bob_engine.create_bundle(b"relay.onion").unwrap();
+    let bob_fp = alice.start_conversation(&bundle, "Bob", "", 1_000).unwrap();
+    let group = alice.create_group("Book club", &[bob_fp], 1_000).unwrap();
+    alice.send(&group, "chapter 3 by Friday", 1_001).unwrap();
+    drop(alice);
+
+    let alice = restored(&path, &vault, &relay, &clock, 0);
+    let g = alice.group(&group).expect("the group survives");
+    assert_eq!(g.name, "Book club");
+    assert!(g.active && g.has_member(&bob_fp));
+    assert_eq!(g.admin, alice.fingerprint());
+    let history = alice.messages(&group).unwrap();
+    assert!(history.iter().any(|m| m.notice), "the notice that it was made");
+    let post = history
+        .iter()
+        .find(|m| m.body == "chapter 3 by Friday")
+        .expect("the post is in the group's history");
+    assert_eq!(post.group_post.unwrap().author, alice.fingerprint());
+    assert!(
+        alice.messages(&bob_fp).unwrap().is_empty(),
+        "a group post is not in the one-to-one history"
+    );
+    let _ = std::fs::remove_file(&path);
+}

@@ -9,11 +9,13 @@ import SwiftUI
 struct VoidApp: App {
     @StateObject private var appState = AppStateBox()
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(Appearance.storageKey) private var appearance: Appearance = .system
 
     var body: some Scene {
         WindowGroup {
             RootView(box: appState)
                 .tint(Theme.accent)
+                .preferredColorScheme(appearance.colorScheme)
                 // FR-STOR-06: the app switcher's snapshot is a screenshot
                 // iOS takes and caches to disk. Covering the content
                 // whenever the scene is not `.active` — not just
@@ -105,22 +107,22 @@ private struct RootView: View {
             MainView().environmentObject(state)
         case .unlocking:
             ZStack {
-                Theme.callBackground.ignoresSafeArea()
+                Theme.heroBackground.ignoresSafeArea()
                 VStack(spacing: 22) {
                     VoidMark(size: 96)
-                    ProgressView().tint(.white)
+                    ProgressView().tint(Theme.heroText)
                     Text("Unlocking…")
                         .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(Theme.heroText.opacity(0.7))
                 }
             }
         case .locked(let message):
             ZStack {
-                Theme.callBackground.ignoresSafeArea()
+                Theme.heroBackground.ignoresSafeArea()
                 VStack(spacing: 20) {
                     VoidMark(size: 96)
                     Text(message)
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(Theme.heroText.opacity(0.85))
                         .multilineTextAlignment(.center)
                     Button("Unlock") { box.unlock() }
                         .buttonStyle(PrimaryButtonStyle())

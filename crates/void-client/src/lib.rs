@@ -78,6 +78,11 @@ pub enum ClientError {
     AttachmentUnavailable,
     /// A transfer was cancelled.
     Cancelled,
+    /// The user is not in that group any more: they left, were removed, or
+    /// it was closed — or the change asked for is one only its admin makes.
+    NotInGroup,
+    /// A group can have at most `void_proto::group::MAX_MEMBERS` members.
+    GroupTooLarge,
     /// System entropy was unavailable.
     Entropy,
     /// The local encrypted store failed to read, write, or authenticate a
@@ -111,6 +116,8 @@ impl core::fmt::Display for ClientError {
             ClientError::AttachmentRefused => "the relay would not take this file",
             ClientError::AttachmentUnavailable => "the relay no longer has this file",
             ClientError::Cancelled => "cancelled",
+            ClientError::NotInGroup => "not in that group",
+            ClientError::GroupTooLarge => "too many members for one group",
             ClientError::Entropy => "system entropy unavailable",
             ClientError::Storage => "local storage failed to read, write, or authenticate",
         };

@@ -3,7 +3,7 @@
 //  Two phones, one relay, the live Tor network: everything a person would do,
 //  driven through the real interface on two Simulators at once. One test plays
 //  Ada, who makes an invitation; the other plays Bea, who accepts it. Then:
-//  messages both ways, a photo, a voice call, and a video call.
+//  messages both ways, a photo, a group, a voice call, and a video call.
 //
 //  The two runs meet through files in a shared directory on the host — the
 //  only thing they share. `scripts/run_ios_e2e.sh` starts a relay behind a
@@ -106,6 +106,26 @@ final class EndToEndUITests: XCTestCase {
         note("photo received and opened")
         post("ada-got-photo")
 
+        // A group (D-035): Ada makes it, writes, and hears Bea's reply.
+        app.navigationBars.buttons["Chats"].tap()
+        tapWhenReady(app.buttons["newGroupButton"], timeout: 10)
+        type("Weekend", into: field(app, "Group name"))
+        tapWhenReady(app.buttons["chooseContact-Bea"], timeout: 10)
+        app.buttons["createGroupButton"].tap()
+        XCTAssertTrue(
+            message(app, "You made the group").waitForExistence(timeout: 30), "the group never opened")
+        snapshot(app, "06a-ada-group-made")
+        send(app, "Group hello from Ada")
+        XCTAssertTrue(waitUntil(timeout: 180) { self.footer(app, "Sent").exists }, "the group message never sent")
+        note("group made, message sent")
+        post("ada-group-sent")
+        XCTAssertTrue(
+            message(app, "Group reply from Bea").waitForExistence(timeout: 400), "Bea's group reply")
+        note("Bea's group reply arrived")
+        snapshot(app, "06b-ada-group-reply")
+        app.navigationBars.buttons["Chats"].tap()
+        openConversation(app, "Bea")
+
         // A voice call, from Ada.
         app.buttons["callButton"].tap()
         tapWhenReady(app.buttons["callDisclosureContinue"], timeout: 15)
@@ -179,6 +199,22 @@ final class EndToEndUITests: XCTestCase {
         note("photo sent")
         snapshot(app, "05-bea-photo-sent")
         post("bea-sent-photo")
+
+        // Ada's group: it appears, with her message in it, and Bea answers.
+        XCTAssertNotNil(wait(for: "ada-group-sent", timeout: 900), "Ada never made the group")
+        app.navigationBars.buttons["Chats"].tap()
+        openConversation(app, "Weekend")
+        XCTAssertTrue(
+            message(app, "Group hello from Ada").waitForExistence(timeout: 400),
+            "Ada's group message never arrived")
+        note("group appeared with Ada's message")
+        snapshot(app, "06a-bea-group")
+        send(app, "Group reply from Bea")
+        XCTAssertTrue(waitUntil(timeout: 180) { self.footer(app, "Sent").exists }, "the reply never sent")
+        note("group reply sent")
+        snapshot(app, "06b-bea-group-replied")
+        app.navigationBars.buttons["Chats"].tap()
+        openConversation(app, "Ada")
 
         // Ada's voice call.
         let answer = app.buttons["answerCallButton"]

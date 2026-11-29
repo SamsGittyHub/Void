@@ -120,6 +120,7 @@ enum VoidError: Error, LocalizedError, Equatable {
     case wrongRelay
     case tooLarge
     case cancelled
+    case notInGroup
 
     init(_ status: VoidStatus) {
         switch status.rawValue {
@@ -134,6 +135,7 @@ enum VoidError: Error, LocalizedError, Equatable {
         case 10: self = .wrongRelay
         case 11: self = .tooLarge
         case 12: self = .cancelled
+        case 13: self = .notInGroup
         default: self = .failed
         }
     }
@@ -165,6 +167,8 @@ enum VoidError: Error, LocalizedError, Equatable {
             return "That file is too big to send. Void sends files up to \(limit)."
         case .cancelled:
             return "Cancelled."
+        case .notInGroup:
+            return "You're not in this group any more, or only the person who made it can do that."
         case .badArgument, .failed, .internalError:
             return "Something went wrong. Nothing was sent."
         }
@@ -598,6 +602,8 @@ final class VoidCore: @unchecked Sendable {
                 let kind = reader.u8()
             else { break }
             var attachment: AttachmentInfo?
+            var author: MessageAuthor?
+            var isNotice = false
             if kind == 1 {
                 guard let fileId = reader.data(16),
                     let size = reader.u64(),
@@ -615,6 +621,18 @@ final class VoidCore: @unchecked Sendable {
             } else if kind != 0 {
                 break
             }
+            guard let group = reader.u8() else { break }
+            switch group {
+            case 0: break
+            case 1: isNotice = true
+            case 2:
+                guard let fingerprint = reader.data(32),
+                    let nameLength = reader.u16(),
+                    let name = reader.string(Int(nameLength))
+                else { return out }
+                author = MessageAuthor(fingerprint: fingerprint, name: name)
+            default: return out
+            }
             out.append(
                 StoredMessage(
                     id: id,
@@ -622,7 +640,9 @@ final class VoidCore: @unchecked Sendable {
                     delivery: DeliveryState(code: delivery),
                     timestamp: Date(timeIntervalSince1970: TimeInterval(timestamp)),
                     text: text,
-                    attachment: attachment
+                    attachment: attachment,
+                    author: author,
+                    isNotice: isNotice
                 )
             )
         }
@@ -656,6 +676,85 @@ final class VoidCore: @unchecked Sendable {
             out.append(ContactSummary(fingerprint: fingerprint, trust: state, name: name))
         }
         return out
+    }
+
+    // MARK: Groups (D-035)
+
+    /// The groups this device knows, those the user left included. Layout
+    /// is documented on `void_engine_groups`.
+    var groups: [GroupSummary] {
+        var reader = ByteReader(CoreBuffer(void_engine_groups(handle)).array)
+        var out: [GroupSummary] = []
+        while !reader.isAtEnd {
+            guard let id = reader.data(32),
+                let flags = reader.u8(),
+                let nameLength = reader.u16(),
+                let name = reader.string(Int(nameLength)),
+                let count = reader.u8()
+            else { break }
+            var members: [GroupMember] = []
+            for _ in 0..<count {
+                guard let fingerprint = reader.data(32),
+                    let contact = reader.u8(),
+                    let memberNameLength = reader.u16(),
+                    let memberName = reader.string(Int(memberNameLength))
+                else { return out }
+                members.append(
+                    GroupMember(fingerprint: fingerprint, name: memberName, isContact: contact == 1))
+            }
+            out.append(
+                GroupSummary(
+                    id: id, name: name, isActive: flags & 1 != 0, isAdmin: flags & 2 != 0,
+                    members: members))
+        }
+        return out
+    }
+
+    /// Make a group of the user and `members`, all contacts. Returns its id,
+    /// which is then used everywhere a contact's fingerprint would be.
+    func createGroup(name: String, members: [Data], now: UInt64) throws -> Data {
+        var id = Data(count: 32)
+        let packed = members.reduce(Data(), +)
+        let status = name.withCString { nameC in
+            packed.withUnsafeBytes { m in
+                id.withUnsafeMutableBytes { out in
+                    void_engine_create_group(
+                        handle, nameC, m.bindMemory(to: UInt8.self).baseAddress, UInt(members.count), now,
+                        out.bindMemory(to: UInt8.self).baseAddress)
+                }
+            }
+        }
+        try check(status)
+        return id
+    }
+
+    /// Set who is in a group the user made: everyone but the user.
+    func setGroupMembers(_ id: Data, members: [Data], now: UInt64) throws {
+        let packed = members.reduce(Data(), +)
+        try check(
+            id.withUnsafeBytes { g in
+                packed.withUnsafeBytes { m in
+                    void_engine_set_group_members(
+                        handle, g.bindMemory(to: UInt8.self).baseAddress,
+                        m.bindMemory(to: UInt8.self).baseAddress, UInt(members.count), now)
+                }
+            })
+    }
+
+    func renameGroup(_ id: Data, to name: String, now: UInt64) throws {
+        try check(
+            id.withUnsafeBytes { g in
+                name.withCString {
+                    void_engine_rename_group(handle, g.bindMemory(to: UInt8.self).baseAddress, $0, now)
+                }
+            })
+    }
+
+    func leaveGroup(_ id: Data, now: UInt64) throws {
+        try check(
+            id.withUnsafeBytes {
+                void_engine_leave_group(handle, $0.bindMemory(to: UInt8.self).baseAddress, now)
+            })
     }
 
     func markVerified(_ fingerprint: Data) throws {
@@ -745,6 +844,37 @@ struct StoredMessage: Equatable {
     let text: String
     /// The file it carries, if it carries one.
     let attachment: AttachmentInfo?
+    /// In a group, who wrote it.
+    var author: MessageAuthor? = nil
+    /// A line about a group itself — "Ada added Cal" — not something said.
+    var isNotice = false
+}
+
+/// Who wrote a message in a group.
+struct MessageAuthor: Equatable {
+    let fingerprint: Data
+    let name: String
+}
+
+// MARK: - Groups
+
+/// A group conversation (D-035), as the core describes it.
+struct GroupSummary: Equatable {
+    let id: Data
+    let name: String
+    /// Whether the user is still in it.
+    let isActive: Bool
+    /// Whether the user made it, and so can rename it and change members.
+    let isAdmin: Bool
+    /// The admin first.
+    let members: [GroupMember]
+}
+
+struct GroupMember: Equatable, Identifiable {
+    let fingerprint: Data
+    let name: String
+    let isContact: Bool
+    var id: Data { fingerprint }
 }
 
 // MARK: - Trust state

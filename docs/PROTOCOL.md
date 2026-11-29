@@ -643,6 +643,7 @@ plaintext = u8(kind) || body
 kind 1 = Text         body = UTF-8
 kind 2 = Call         body = CallSignal (§13b)
 kind 3 = Attachment   body = Attachment (§13c)
+kind 4 = Group        body = GroupMessage (§13d)
 ```
 
 An unknown kind is an error, never a silent drop — a message a client cannot
@@ -660,6 +661,11 @@ message, so the handshake must fail instead.
 Kind 3 is half of why it is now `v4`: a `v3` client cannot read an attachment,
 so a `v3` and a `v4` client must not be able to complete a handshake at all.
 The offer's flags byte (§13b) is the other half.
+
+Kind 4 did not change `PROTOCOL_ID`. It adds a message type and changes nothing
+an existing one means, so a `v4` client without it only fails to read group
+messages — which it reports as unreadable, the rule above — and still reads
+everything else. No `v4` build without it was released beyond test devices.
 
 ---
 
@@ -890,6 +896,54 @@ store's key leaves every kept file unreadable.
 
 ---
 
+## 13d. Groups (D-035)
+
+A group has no key of its own. Every group message is an ordinary pairwise
+ratchet message, kind 4, sent separately to each member it is for, so it has
+every property in §15 that a pairwise message has, and the relay cannot tell
+it from one.
+
+```
+GroupMessage = raw(group_id : 32) || u8(body_type) || body
+body_type 1 = State   u64(epoch) || u16(name_len) || name
+                      || u8(n) || n × ( raw(fingerprint : 32) || u16(len) || name )
+body_type 2 = Post    raw(post_id : 16) || raw(author : 32)
+                      || u8(1) || u32(len) || UTF-8 text
+                      || u8(2) || u32(len) || Attachment (§13c)
+body_type 3 = Leave   (empty)
+```
+
+`group_id` and `post_id` are random. Names are at most 64 bytes, text 64 KiB,
+and a group at most `MAX_MEMBERS` (32) members; a state that lists one
+fingerprint twice is malformed.
+
+**The admin.** The member who makes a group is its admin, and the only member
+whose `State` anyone applies. A receiver learns a group from a `State` that
+lists both the receiver and the sender; after that it applies a `State` only
+from that admin and only with a higher `epoch`. A `State` without the receiver
+means the receiver was removed; an empty member list means the group was
+closed. Either way the receiver stops sending to it. `Leave` goes to the admin,
+who removes the sender and sends everyone the new state.
+
+**Delivery.** A member sends a `Post` to every member it has a session with.
+The admin has a session with every member, since a group can only be made of
+the admin's contacts, so it forwards every `Post` it receives directly from its
+author to all other members. A receiver accepts a `Post` whose `author` is not
+its sender only from the admin, and only for an author on the roster. Copies
+share a `post_id`, and a receiver keeps the first. Forwarding means two members
+who are strangers still hear each other, through the admin's device, while it
+runs.
+
+**Files.** A `Post` can carry an `Attachment`; every member fetches the same
+blob. A member who fetches a group's file does not delete it from the relay, as
+the recipient of a one-to-one file does, because others still need it. It
+expires after the blob TTL instead.
+
+*Tests:* `group::tests::*` in `void-proto`, `tests/groups.rs` in
+`void-client`.
+
+---
+
 ## 14. Constants
 
 | Constant | Value |
@@ -919,6 +973,7 @@ store's key leaves every kept file unreadable.
 | Blob TTL | 7 days |
 | Blob upload window | 1 hour |
 | Blob capacity, per relay (default) | 1 GiB |
+| `MAX_MEMBERS` (group) | 32 |
 
 ---
 
@@ -944,6 +999,8 @@ store's key leaves every kept file unreadable.
 | Relay cannot rearrange or splice a file | blob id, index and count are AEAD associated data | `a_relay_cannot_reorder_truncate_or_move_chunks` |
 | A seized relay's table cannot fetch a file | blobs keyed by a hash of the token | `the_table_holds_the_id_not_the_token` |
 | Small files are one size | chunk count padded, floor of 8 | `padding_hides_small_files_entirely` |
+| Relay cannot tell a group message from a pairwise one | groups are pairwise messages, kind inside the ciphertext | `a_group_reaches_members_who_are_not_each_others_contacts` |
+| Only a group's admin changes who is in it | receivers apply states from the admin only | `only_the_admin_changes_a_group_or_speaks_for_someone_else` |
 | Relay cannot stall delivery with partial messages | reassembly evicts, never fails | `a_flood_of_stalled_messages_does_not_block_a_real_one` |
 | Relay holds no key material | intrinsic proof verification | `a_key_that_does_not_address_the_queue_is_refused` |
 | No message-length leak | fixed record size | `every_deposit_the_relay_sees_is_the_same_size` |
@@ -971,5 +1028,10 @@ is misleading:
   size of the padded file (D-032).
 - It does not hide a video call from a voice call: a video call's stream is
   five times the size (D-033).
+- It does not authenticate a forwarded group message end to end. When the
+  admin passes on a post from a member who is not your contact, you have the
+  admin's word for who wrote it (D-035).
+- It does not hide group size from someone watching a member's connection:
+  a post costs one message per member.
 - It provides no plausible deniability. It provides fast, verifiable destruction
   instead.

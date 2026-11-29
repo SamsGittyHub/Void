@@ -1569,6 +1569,66 @@ installed on an iPad Air (M3) running iPadOS 27.2.1, and launched, from Xcode
 
 ---
 
+## D-035 — Groups are pairwise messages, with the maker as the one source of truth
+
+**Decision.** A group is a member list and a name, held by every member. Its
+messages travel as ordinary pairwise messages (content kind 4), one copy per
+member, each over the session with that member (PROTOCOL §13d). The member who
+makes the group is its admin: the only one who adds, removes or renames, and
+the one who forwards each post to the members its author cannot reach.
+
+**Why pairwise, not a group key.** A shared sender key (Signal's approach) or
+MLS would send one copy instead of N, but each brings a second key schedule
+with its own forward-secrecy and post-compromise story, its own state to
+persist and repair, and its own post-quantum question, all to answer again.
+Pairwise copies inherit everything the existing sessions already have: the
+hybrid handshake, the ratchet's PQ steps, fixed-size records, the
+constant-rate scheduler. The cost is traffic, N copies of every post, which is
+why `MAX_MEMBERS` is 32: at the scheduler's one record per five seconds, a
+short post to a full group takes about two and a half minutes to leave.
+
+**Why one admin.** With every member able to change the roster, two changes
+made at once need a merge, and a merge done differently on two devices splits
+the group. One writer, with an epoch that only rises, cannot diverge. The
+admin is also the one member guaranteed a session with everyone, which is what
+makes forwarding possible.
+
+**What forwarding costs, said plainly.** Members who are not each other's
+contacts have no session between them. Without forwarding, half of a typical
+group would never hear the other half. With it, they do, but for those posts
+they have the admin's word for who wrote them, not the author's own
+authentication, and the forwarded copy flows only while the admin's app runs.
+A receiver accepts that claim only from the admin and only about someone on the
+roster. The app says that members who are not your contacts are named by the
+group's maker, and the group screens say that messages pass through the maker.
+A member who is your contact also sends to you directly, and whichever copy
+arrives first is the one kept.
+
+**Leaving.** A member's `Leave` goes to the admin, who removes them and tells
+everyone. The admin leaving closes the group, since no one else may change it.
+A removed or departed member keeps the history, which retention then expires.
+A new member sees messages from when they joined, not before: there is no
+history to give them that was ever encrypted to them.
+
+**Files.** Every member fetches the same blob, so no member deletes it after
+fetching, unlike a one-to-one file (D-032). It expires after the blob TTL.
+
+**Not done.** Calls in groups (D-024 calls are two onion services meeting).
+Handing a group to a new admin. Reading the roster's names from anywhere but
+the admin: a member you do not know is shown by the name the admin gave them.
+
+**How this was checked.** `tests/groups.rs` in `void-client` runs three
+engines through one relay: Ada makes a group with Bea and Cal, who are not
+each other's contacts. Bea's post reaches Cal once, credited to Bea; Cal's
+reaches Bea; Ada removes Cal, who can then no longer send; Bea leaves, and Ada
+drops her. A second test shows a member cannot rename the group or change its
+members, and no one can add someone who is not a contact. `tests/persistence.rs` shows a
+group, its roster and its history survive a restart. The two-Simulator
+UI test (`scripts/run_ios_e2e.sh`) makes a group over Tor and exchanges a
+message each way in it.
+
+---
+
 ## Open, and deliberately so
 
 **PRD §13.3 — who runs the relays.** Not resolved. The code supports any

@@ -27,6 +27,17 @@ enum Theme {
     /// so it reads in light and dark mode alike.
     static let incoming = Color(.secondarySystemBackground)
 
+    /// Behind the brand moments — the onboarding hero, the security code, the
+    /// unlock screen: deep space in dark mode, a soft violet dawn in light.
+    static let heroBackground = LinearGradient(
+        colors: [
+            Color(light: Color(red: 0.96, green: 0.95, blue: 1.0), dark: Color(red: 0.04, green: 0.04, blue: 0.10)),
+            Color(light: Color(red: 0.85, green: 0.82, blue: 1.0), dark: Color(red: 0.12, green: 0.08, blue: 0.27)),
+        ],
+        startPoint: .top, endPoint: .bottom)
+    /// Text on `heroBackground`.
+    static let heroText = Color(light: Color(red: 0.11, green: 0.09, blue: 0.26), dark: .white)
+
     /// Behind a call: deep space, whatever the system appearance.
     static let callBackground = LinearGradient(
         colors: [Color(red: 0.04, green: 0.04, blue: 0.10), Color(red: 0.12, green: 0.08, blue: 0.27)],
@@ -210,6 +221,44 @@ struct PulsingRings: View {
     }
 }
 
+/// Light, dark, or whatever the system is set to: the user's choice, kept
+/// in `UserDefaults` under `Appearance.storageKey`. Only a display preference
+/// — nothing about the user's contacts or messages.
+enum Appearance: String, CaseIterable, Identifiable {
+    case system, light, dark
+
+    static let storageKey = "appearance"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+
+    /// `nil` follows the system.
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+extension Color {
+    /// One colour for light mode and another for dark, resolved by UIKit as
+    /// the appearance changes.
+    init(light: Color, dark: Color) {
+        self.init(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark ? UIColor(dark) : UIColor(light)
+        })
+    }
+}
+
 enum Format {
     /// "14:05" today, "Yesterday", "Tue", or "12 Mar" further back.
     static func listTime(_ date: Date) -> String {
@@ -267,9 +316,11 @@ struct VoidMark: View {
                             Color(red: 0.62, green: 0.52, blue: 1.0),
                         ], center: .center),
                     lineWidth: size * 0.075)
+                .frame(width: size, height: size)
             Circle()
-                .fill(Color.black)
+                .fill(Color(light: Color(red: 0.10, green: 0.08, blue: 0.22), dark: .black))
                 .padding(size * 0.075)
+                .frame(width: size, height: size)
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)

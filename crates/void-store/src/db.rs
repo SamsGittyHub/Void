@@ -78,6 +78,9 @@ pub enum Kind {
     /// arriving. The relay deleted it when it handed it over, so this is the
     /// only copy; it expires when the relay would have expired the rest.
     Inbox = 9,
+    /// A group conversation (D-035): its name, members, and admin. Not
+    /// expired by retention; its messages are.
+    Group = 10,
 }
 
 impl Kind {
@@ -96,6 +99,7 @@ impl Kind {
             7 => Kind::Outbox,
             8 => Kind::Invite,
             9 => Kind::Inbox,
+            10 => Kind::Group,
             _ => return Err(StoreError::Corrupt),
         })
     }

@@ -84,6 +84,9 @@ pub enum VoidStatus {
     TooLarge = 11,
     /// The transfer was cancelled.
     Cancelled = 12,
+    /// The user is no longer in that group, or the change is one only the
+    /// group's admin can make (D-035).
+    NotInGroup = 13,
 }
 
 /// The largest `now` this boundary accepts: 3000-01-01T00:00:00Z, in Unix
@@ -188,8 +191,13 @@ impl VoidEngine {
         {
             return Some(found);
         }
-        let (attachment, _peer, direction) = self.inner.lock().ok()?.attachment(id)?;
-        let incoming = direction == void_store::model::Direction::Incoming;
+        let guard = self.inner.lock().ok()?;
+        let (attachment, conversation, direction) = guard.attachment(id)?;
+        // "Incoming" here means "delete from the relay once fetched", which a
+        // group's file never is: the other members still need it.
+        let incoming =
+            direction == void_store::model::Direction::Incoming && !guard.is_group(&conversation);
+        drop(guard);
         self.remember_attachment(&attachment, incoming);
         Some(CachedAttachment {
             attachment,
@@ -385,6 +393,11 @@ fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 ///     u16 LE(mime_len) || raw(mime)
 ///     u8(local)          1 if this device holds the sealed copy, so
 ///                        [`void_engine_attachment_read`] can open it now
+///   u8(group)            0 = an ordinary message; 1 = a notice about a group
+///                        ("Ada added Cal"); 2 = a group post (D-035),
+///                        followed by:
+///     raw(author : 32)                   the author's fingerprint
+///     u16 LE(name_len) || raw(name)      what to call them
 /// ```
 ///
 /// Never the attachment's key or token: those stay in the core, and the id is
@@ -415,20 +428,54 @@ pub unsafe extern "C" fn void_engine_messages(
         drop(guard);
         for (_, m) in &messages {
             if let Some(a) = &m.attachment {
-                (*engine)
-                    .remember_attachment(a, m.direction == void_store::model::Direction::Incoming);
+                // A group's file is fetched by every member, so no one
+                // member deletes it from the relay: it expires there instead.
+                (*engine).remember_attachment(
+                    a,
+                    m.direction == void_store::model::Direction::Incoming && m.group_post.is_none(),
+                );
             }
         }
+        let names = author_names(&*engine, &fp, &messages);
         let dir = (*engine).attachments.as_deref();
-        VoidBytes::from_vec(encode_stored_messages(&messages, |id| {
-            dir.is_some_and(|d| sealed_copy_path(d, id).is_file())
-        }))
+        VoidBytes::from_vec(encode_stored_messages(
+            &messages,
+            |id| dir.is_some_and(|d| sealed_copy_path(d, id).is_file()),
+            |author| names.get(author).cloned().unwrap_or_default(),
+        ))
     })
+}
+
+/// The name to show for each author in a group's history.
+///
+/// # Safety
+/// `engine` must be valid.
+unsafe fn author_names(
+    engine: &VoidEngine,
+    conversation: &[u8; 32],
+    messages: &[(u64, void_store::model::StoredMessage)],
+) -> std::collections::BTreeMap<[u8; 32], String> {
+    let mut names = std::collections::BTreeMap::new();
+    let Ok(guard) = engine.inner.lock() else {
+        return names;
+    };
+    let Some(group) = guard.group(conversation) else {
+        return names;
+    };
+    for (_, m) in messages {
+        if let Some(post) = &m.group_post {
+            names
+                .entry(post.author)
+                .or_insert_with(|| guard.member_name(group, &post.author));
+        }
+    }
+    names
 }
 
 fn encode_stored_messages(
     messages: &[(u64, void_store::model::StoredMessage)],
     is_local: impl Fn(&void_proto::attachment::BlobId) -> bool,
+    author_name: impl Fn(&[u8; 32]) -> String,
 ) -> Vec<u8> {
     use void_store::model::{DeliveryState, Direction};
     let mut out = Vec::new();
@@ -463,6 +510,18 @@ fn encode_stored_messages(
                 out.extend_from_slice(a.mime.as_bytes());
                 out.push(u8::from(is_local(&blob)));
             }
+        }
+        match (&m.group_post, m.notice) {
+            (Some(post), _) => {
+                out.push(2);
+                out.extend_from_slice(&post.author);
+                let name = author_name(&post.author);
+                let name = void_proto::group::truncate(&name, u16::MAX as usize);
+                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                out.extend_from_slice(name.as_bytes());
+            }
+            (None, true) => out.push(1),
+            (None, false) => out.push(0),
         }
     }
     out
@@ -1304,6 +1363,8 @@ fn client_status(e: void_client::ClientError) -> VoidStatus {
         E::OwnInvite => VoidStatus::OwnInvite,
         E::WrongRelay => VoidStatus::WrongRelay,
         E::InvalidInvite => VoidStatus::BadArgument,
+        E::NotInGroup => VoidStatus::NotInGroup,
+        E::GroupTooLarge => VoidStatus::TooLarge,
         _ => VoidStatus::Failed,
     }
 }
@@ -1343,9 +1404,7 @@ pub unsafe extern "C" fn void_engine_send(
                 *out_message_id = id;
                 VoidStatus::Ok
             }
-            Err(void_client::ClientError::ContactKeyChanged) => VoidStatus::KeyChanged,
-            Err(void_client::ClientError::TorUnavailable) => VoidStatus::Offline,
-            Err(_) => VoidStatus::Failed,
+            Err(e) => client_status(e),
         }
     })
 }
@@ -1425,8 +1484,10 @@ pub unsafe extern "C" fn void_engine_tick(
             Ok(TickOutcome::Retrieved(messages)) => {
                 *out_outcome = VoidTickOutcome::Retrieved;
                 *out_messages = VoidBytes::from_vec(encode_received_messages(&messages));
-                for a in messages.iter().filter_map(|m| m.attachment.as_ref()) {
-                    (*engine).remember_attachment(a, true);
+                for m in &messages {
+                    if let Some(a) = &m.attachment {
+                        (*engine).remember_attachment(a, m.author.is_none());
+                    }
                 }
                 // The retention sweep runs in the retrieval slot; files whose
                 // messages it just deleted go too, at most every ten minutes.
@@ -1486,6 +1547,208 @@ pub unsafe extern "C" fn void_engine_contacts(engine: *const VoidEngine) -> Void
             out.extend_from_slice(&name_bytes[..name_bytes.len().min(u16::MAX as usize)]);
         }
         VoidBytes::from_vec(out)
+    })
+}
+
+/// The groups this device knows (D-035), those the user has left included.
+///
+/// Encoding: repeated
+///
+/// ```text
+///   raw(id : 32)
+///   u8(flags)            bit 0: the user is still in it; bit 1: the user
+///                        is its admin, so can rename it and change members
+///   u16 LE(name_len) || raw(name)
+///   u8(member_count), then for each member:
+///     raw(fingerprint : 32)
+///     u8(contact)        1 if they are one of the user's contacts
+///     u16 LE(name_len) || raw(name)   what to call them; "You" for the user
+/// ```
+///
+/// The admin is always the first member.
+///
+/// # Safety
+/// `engine` must be valid. Free the result with [`void_free_bytes`].
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_groups(engine: *const VoidEngine) -> VoidBytes {
+    if engine.is_null() {
+        return VoidBytes::empty();
+    }
+    guard_bytes(|| {
+        let Ok(guard) = (*engine).inner.lock() else {
+            return VoidBytes::empty();
+        };
+        let me = guard.fingerprint();
+        let mut out = Vec::new();
+        for g in guard.groups() {
+            out.extend_from_slice(&g.id);
+            out.push(u8::from(g.active) | (u8::from(g.admin == me) << 1));
+            push_str16(&mut out, &g.name);
+            let mut members: Vec<&void_proto::group::Member> = g.members.iter().collect();
+            members.sort_by_key(|m| m.fingerprint != g.admin);
+            out.push(u8::try_from(members.len()).unwrap_or(u8::MAX));
+            for m in members {
+                out.extend_from_slice(&m.fingerprint);
+                out.push(u8::from(guard.contact(&m.fingerprint).is_some()));
+                push_str16(&mut out, &guard.member_name(g, &m.fingerprint));
+            }
+        }
+        VoidBytes::from_vec(out)
+    })
+}
+
+fn push_str16(out: &mut Vec<u8>, s: &str) {
+    let s = void_proto::group::truncate(s, u16::MAX as usize);
+    out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// `count` fingerprints of 32 bytes each, from `members`.
+///
+/// # Safety
+/// `members` must be valid for `count * 32` bytes, or null with `count == 0`.
+unsafe fn fingerprints(members: *const u8, count: usize) -> Option<Vec<[u8; 32]>> {
+    let bytes = slice_from(members, count.checked_mul(32)?)?;
+    Some(
+        bytes
+            .chunks_exact(32)
+            .map(|c| c.try_into().expect("32 bytes"))
+            .collect(),
+    )
+}
+
+/// Make a group of the user and `count` contacts, whose fingerprints are
+/// packed one after another at `members`. The user is its admin. Writes the
+/// new group's 32-byte id to `out_id`; the group's messages are then sent and
+/// listed under that id, exactly as a contact's are under their fingerprint.
+///
+/// `TooLarge` past `void_proto::group::MAX_MEMBERS` members, `Failed` if one
+/// of them is not a contact.
+///
+/// # Safety
+/// `engine` must be valid; `name` NUL-terminated UTF-8; `members` valid for
+/// `count * 32` bytes; `out_id` writable for 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_create_group(
+    engine: *mut VoidEngine,
+    name: *const c_char,
+    members: *const u8,
+    count: usize,
+    now: u64,
+    out_id: *mut u8,
+) -> VoidStatus {
+    if engine.is_null() || name.is_null() || out_id.is_null() || !plausible_seconds(now) {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let Ok(name) = CStr::from_ptr(name).to_str() else {
+            return VoidStatus::BadArgument;
+        };
+        let Some(members) = fingerprints(members, count) else {
+            return VoidStatus::BadArgument;
+        };
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.create_group(name, &members, now) {
+            Ok(id) => {
+                std::ptr::copy_nonoverlapping(id.as_ptr(), out_id, 32);
+                VoidStatus::Ok
+            }
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// Set who is in a group the user made: `members` is everyone but the user.
+/// Those added and those removed are told. `NotInGroup` if the user is not
+/// the group's admin or has left it.
+///
+/// # Safety
+/// `engine` must be valid; `id` 32 readable bytes; `members` valid for
+/// `count * 32` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_set_group_members(
+    engine: *mut VoidEngine,
+    id: *const u8,
+    members: *const u8,
+    count: usize,
+    now: u64,
+) -> VoidStatus {
+    if engine.is_null() || id.is_null() || !plausible_seconds(now) {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let mut group = [0u8; 32];
+        std::ptr::copy_nonoverlapping(id, group.as_mut_ptr(), 32);
+        let Some(members) = fingerprints(members, count) else {
+            return VoidStatus::BadArgument;
+        };
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.set_group_members(&group, &members, now) {
+            Ok(()) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// Rename a group the user made. `NotInGroup` if they did not make it.
+///
+/// # Safety
+/// `engine` must be valid; `id` 32 readable bytes; `name` NUL-terminated
+/// UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_rename_group(
+    engine: *mut VoidEngine,
+    id: *const u8,
+    name: *const c_char,
+    now: u64,
+) -> VoidStatus {
+    if engine.is_null() || id.is_null() || name.is_null() || !plausible_seconds(now) {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let mut group = [0u8; 32];
+        std::ptr::copy_nonoverlapping(id, group.as_mut_ptr(), 32);
+        let Ok(name) = CStr::from_ptr(name).to_str() else {
+            return VoidStatus::BadArgument;
+        };
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.rename_group(&group, name, now) {
+            Ok(()) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// Leave a group. For its admin, this closes it for everyone. The history
+/// stays on this device until retention removes it.
+///
+/// # Safety
+/// `engine` must be valid; `id` 32 readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_leave_group(
+    engine: *mut VoidEngine,
+    id: *const u8,
+    now: u64,
+) -> VoidStatus {
+    if engine.is_null() || id.is_null() || !plausible_seconds(now) {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let mut group = [0u8; 32];
+        std::ptr::copy_nonoverlapping(id, group.as_mut_ptr(), 32);
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.leave_group(&group, now) {
+            Ok(()) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
     })
 }
 
@@ -1885,7 +2148,9 @@ fn sweep_attachments(engine: &VoidEngine) {
 /// holds only this handle.
 pub struct VoidAttachment {
     attachment: void_proto::attachment::Attachment,
-    /// Received rather than sent: once fetched, the relay's copy is deleted.
+    /// Received rather than sent, one to one: once fetched, the relay's copy
+    /// is deleted. A group's file is not, since the other members still need
+    /// it; it expires on the relay instead (D-035).
     incoming: bool,
     dir: std::path::PathBuf,
     progress: void_client::attachment::Progress,
@@ -3637,6 +3902,8 @@ mod tests {
                         body: "sent".to_string(),
                         delivery: DeliveryState::Deposited,
                         attachment: None,
+                        group_post: None,
+                        notice: false,
                     },
                 ),
                 (
@@ -3648,10 +3915,13 @@ mod tests {
                         body: "cap".to_string(),
                         delivery: DeliveryState::Received,
                         attachment: Some(attachment),
+                        group_post: None,
+                        notice: false,
                     },
                 ),
             ],
             |id| *id == blob,
+            |_| String::new(),
         );
         // Decode it the way Swift and Kotlin do.
         let mut pos = 0;
@@ -3682,6 +3952,7 @@ mod tests {
                 let local = take(1)[0];
                 file = Some((file_id, size, width, height, name, mime, local));
             }
+            assert_eq!(take(1)[0], 0, "neither is a group message");
             decoded.push((id, direction, delivery, timestamp, text, kind, file));
         }
         assert_eq!(pos, encoded.len(), "nothing left over");
@@ -4041,11 +4312,13 @@ mod tests {
             contact_fingerprint: [7u8; 32],
             text: "hello".to_string(),
             attachment: None,
+            author: None,
         };
         let b = void_client::engine::ReceivedMessage {
             contact_fingerprint: [9u8; 32],
             text: "".to_string(),
             attachment: None,
+            author: None,
         };
         let encoded = encode_received_messages(&[a, b]);
 
@@ -4543,7 +4816,7 @@ mod tests {
             let bytes = std::slice::from_raw_parts(history.data, history.len).to_vec();
             void_free_bytes(history);
             assert!(bytes.windows(16).any(|w| w == id));
-            assert_eq!(*bytes.last().unwrap(), 1, "alice holds her own sealed copy");
+            assert_eq!(bytes[bytes.len() - 2], 1, "alice holds her own sealed copy");
 
             // The pointer travels; Bob's history shows a file not yet here.
             for _ in 0..60 {
@@ -4555,7 +4828,7 @@ mod tests {
             let bytes = std::slice::from_raw_parts(history.data, history.len).to_vec();
             void_free_bytes(history);
             assert!(bytes.windows(16).any(|w| w == id), "bob has the pointer");
-            assert_eq!(*bytes.last().unwrap(), 0, "but not the file yet");
+            assert_eq!(bytes[bytes.len() - 2], 0, "but not the file yet");
             let mut out = VoidBytes::empty();
             assert_eq!(
                 void_engine_attachment_read(bob, id.as_ptr(), &mut out),

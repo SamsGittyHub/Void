@@ -146,10 +146,10 @@ struct ProtectionScreen: View {
                 .padding(.top, 26)
             Text("Void")
                 .font(.system(size: 34, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
+                .foregroundStyle(Theme.heroText)
             Text("Messages, calls and files that go only where you send them — over Tor, end to end.")
                 .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(Theme.heroText.opacity(0.75))
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 24)
                 .padding(.bottom, 26)
@@ -157,7 +157,7 @@ struct ProtectionScreen: View {
         .frame(maxWidth: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .fill(Theme.callBackground))
+                .fill(Theme.heroBackground))
         .padding(.top, 12)
         .accessibilityElement(children: .combine)
     }
