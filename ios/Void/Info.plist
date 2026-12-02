@@ -31,6 +31,21 @@
 	     and whoever distributes answers them. Setting it to NO to skip the
 	     questions would be a false declaration. -->
 
+	<!-- FR-DISC-01: an invitation link (void://i/…) tapped in another app
+	     opens Void on the "Add a contact" screen. The link carries only
+	     where to collect the sealed invitation; tapping it sends nothing. -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>app.void.invite</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>void</string>
+			</array>
+		</dict>
+	</array>
+
 	<!-- FR-DISC-01: QR scanning for contact establishment; D-033: video
 	     calls. Asked for when the user scans a code or chooses a video call,
 	     never at launch. -->
@@ -53,7 +68,8 @@
 
 	<!-- A call keeps running when the screen locks or the user switches apps,
 	     as a phone call does. Only while a call's audio session is active;
-	     nothing else runs in the background. -->
+	     nothing else runs in the background beyond the half minute iOS grants
+	     any app to finish up after the user leaves it. -->
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

@@ -59,11 +59,21 @@ use void_client::transport::TorTransport;
 pub mod call;
 
 /// How long a single blocking read or write may take before this crate gives
-/// up on the circuit and reports it as gone. Generous, because Tor circuit
-/// latency is not comparable to a LAN — but finite, because FR-TRANS-05's
+/// up on the circuit and reports it as gone. Finite, because FR-TRANS-05's
 /// "queue and retry" only works if a dead circuit is eventually reported as
 /// dead rather than hung forever.
-const IO_TIMEOUT: Duration = Duration::from_secs(120);
+///
+/// Thirty seconds, not the two minutes it was. The relay answers every frame
+/// at once, so a healthy circuit replies within a few seconds even on a slow
+/// mobile network; nothing here ever waits on a quiet line. What does wait is
+/// a phone coming back to the foreground: iOS cuts its connections while the
+/// app is suspended, the circuit is dead without anyone having said so, and
+/// the first exchange after returning blocks for this long — holding the
+/// engine, with nothing sent or received — before the app learns it is
+/// offline and reconnects. Two minutes of that after every switch to another
+/// app is what made adding a contact on a real phone fail: the person who
+/// switched to Messages to send the link came back to a frozen app.
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long opening a circuit to the relay may take before it is abandoned.
 ///
