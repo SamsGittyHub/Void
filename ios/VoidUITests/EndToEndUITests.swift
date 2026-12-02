@@ -66,12 +66,30 @@ final class EndToEndUITests: XCTestCase {
         XCTAssertTrue(link.hasPrefix("void://i/"), link)
         note("invitation made: \(link.prefix(24))…")
         snapshot(app, "01-ada-invitation")
-        post("link", link)
+
+        // The link can be sent only once the invitation is on the relay.
+        let status = app.staticTexts["inviteStatus"]
+        let share = app.buttons["shareInviteButton"]
+        XCTAssertFalse(share.isEnabled && !status.label.contains("Ready"), "sharable before it was ready")
+        XCTAssertTrue(
+            waitUntil(timeout: 300) { status.label.contains("Ready") }, "the invitation never finished uploading")
+        XCTAssertTrue(share.isEnabled, "ready, but the link can't be shared")
+        note("invitation ready to share")
+
+        // What a person does next on a phone: leave Void to send the link in
+        // another app, long enough for iOS to suspend it, and come back.
+        XCUIDevice.shared.press(.home)
+        post("link", "Add me on Void: \(link)\n\nIf the link doesn't open, paste this into Void.")
+        sleep(60)
+        app.activate()
+        // The privacy cover fades out as the app becomes active; a tap
+        // before then lands on the cover, not the screen beneath.
+        sleep(2)
+        note("back in Void after a minute away")
 
         // Bea collects it, confirms, and her handshake arrives. The sheet
         // says so — and if something swiped it away meanwhile, the contact
         // appearing in the list says the same thing.
-        let status = app.staticTexts["inviteStatus"]
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Bea'")).firstMatch
         XCTAssertTrue(
             waitUntil(timeout: 600) { (status.exists && status.label.contains("joined")) || row.exists },
@@ -167,9 +185,18 @@ final class EndToEndUITests: XCTestCase {
         waitConnected(app)
 
         let link = try XCTUnwrap(wait(for: "link", timeout: 900), "Ada never made an invitation")
+        // Bea, too, was in another app when the link arrived.
+        XCUIDevice.shared.press(.home)
+        sleep(60)
+        app.activate()
+        // The privacy cover fades out as the app becomes active; a tap
+        // before then lands on the cover, not the screen beneath.
+        sleep(2)
+        note("back in Void after a minute away")
         app.buttons["Add contact"].tap()
-        app.buttons["Scan or paste"].tap()
-        type(link, into: field(app, "void://…"))
+        tapWhenReady(app.buttons["Scan or paste"], timeout: 10)
+        // The whole message, not just the link: Void finds the link in it.
+        type(link.replacingOccurrences(of: "\n", with: " "), into: field(app, "void://…"))
         app.buttons["openLinkButton"].tap()
         note("opened the invitation")
 

@@ -5,13 +5,30 @@
 //  recognition on-device; this file hands back the first `void://` code it
 //  sees. An invitation is one code (D-027), so there is nothing to reassemble.
 
+import AVFoundation
 import SwiftUI
+import UIKit
 import VisionKit
 
 /// Whether a scanned payload is a Void link at all. Everything else in view —
 /// a menu, a parking meter — is ignored rather than reported as an error.
 func isVoidLink(_ payload: String) -> Bool {
     payload.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("void://")
+}
+
+/// The first `void://` link anywhere in `text` — what someone pastes is often
+/// the whole message the link came in, not the link alone.
+func findVoidLink(in text: String) -> String? {
+    guard let start = text.range(of: "void://", options: .caseInsensitive) else { return nil }
+    let stoppers = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "<>\"'"))
+    var end = start.upperBound
+    while end < text.endIndex, text[end].unicodeScalars.allSatisfy({ !stoppers.contains($0) }) {
+        end = text.index(after: end)
+    }
+    var link = String(text[start.lowerBound..<end])
+    // Sentence punctuation a message app or a person put after the link.
+    while let last = link.last, ".,;:!?)".contains(last) { link.removeLast() }
+    return link.count > "void://".count ? link : nil
 }
 
 struct InviteScannerView: UIViewControllerRepresentable {
@@ -84,13 +101,35 @@ struct InviteScanSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var failure: String?
+    /// Camera permission, asked for here rather than assumed: `isAvailable`
+    /// is false until it is granted, so without asking, a phone that had
+    /// never used the scanner was told scanning wasn't available at all.
+    @State private var cameraAccess = AVCaptureDevice.authorizationStatus(for: .video)
 
     var body: some View {
         NavigationStack {
             Group {
                 if let failure {
                     unavailable(failure)
-                } else if DataScannerViewController.isSupported && DataScannerViewController.isAvailable {
+                } else if !DataScannerViewController.isSupported {
+                    unavailable("Scanning isn't available on this device. Paste the invitation link instead.")
+                } else if cameraAccess == .notDetermined {
+                    ProgressView()
+                        .task {
+                            let granted = await AVCaptureDevice.requestAccess(for: .video)
+                            cameraAccess = granted ? .authorized : .denied
+                        }
+                } else if cameraAccess != .authorized {
+                    VStack(spacing: 16) {
+                        unavailable("Void isn't allowed to use the camera. Allow it in Settings, or paste the invitation link instead.")
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else if DataScannerViewController.isAvailable {
                     ZStack(alignment: .bottom) {
                         InviteScannerView(
                             onScanned: { link in

@@ -149,6 +149,7 @@ private struct RootView: View {
 
 private struct MainView: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         if !state.protectionAcknowledged {
@@ -199,6 +200,18 @@ private struct MainView: View {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(state.lastError ?? "")
+            }
+            // A `void://` link tapped in Messages, Mail or anywhere else.
+            .onOpenURL { url in
+                state.openInvite(url.absoluteString)
+                state.showingNewContact = true
+            }
+            .onChange(of: scenePhase) { phase in
+                switch phase {
+                case .background: state.enteredBackground()
+                case .active: state.becameActive()
+                default: break
+                }
             }
         }
     }
@@ -336,6 +349,10 @@ private struct NewContactView: View {
             .sheet(isPresented: $showingScanner) {
                 InviteScanSheet { link in state.openInvite(link) }
             }
+            .onAppear {
+                // Opened from a tapped link: show its progress, not my code.
+                if state.openedInvite != nil { mode = .scan }
+            }
             .onChange(of: state.openedInvite) { opened in
                 guard let opened else { return }
                 mode = .scan
@@ -372,12 +389,19 @@ private struct NewContactView: View {
                             .multilineTextAlignment(.center)
                             .accessibilityIdentifier("inviteStatus")
                     }
+                    // The link goes out only once the invitation is on the
+                    // relay. Sending it sooner meant switching to another app
+                    // mid-upload, iOS suspending this one, and the other
+                    // person waiting for an invitation that never finished
+                    // arriving.
+                    let ready = invite.uploadRemaining == 0 && !invite.expired
                     HStack(spacing: 10) {
-                        ShareLink(item: invite.link) {
+                        ShareLink(item: shareText(invite.link)) {
                             Label("Share link", systemImage: "square.and.arrow.up")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("shareInviteButton")
                         Button {
                             UIPasteboard.general.string = invite.link
                         } label: {
@@ -387,6 +411,7 @@ private struct NewContactView: View {
                         .buttonStyle(.bordered)
                     }
                     .controlSize(.large)
+                    .disabled(!ready || invite.joinedName != nil)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 12)
@@ -439,6 +464,14 @@ private struct NewContactView: View {
         }
     }
 
+    /// What "Share link" sends: the link, and what to do with it, since a
+    /// messaging app may not make a `void://` link tappable. Pasting the whole
+    /// message into Void works too: it finds the link inside.
+    private func shareText(_ link: String) -> String {
+        "Add me on Void: \(link)\n\nIf the link doesn't open, copy this message, open Void, tap the "
+            + "new-chat button, choose \"Scan or paste\" and paste it."
+    }
+
     private func status(of invite: ShownInvite) -> String {
         let who = invite.contactLabel.isEmpty ? "them" : invite.contactLabel
         if let joined = invite.joinedName {
@@ -451,14 +484,16 @@ private struct NewContactView: View {
         case .none:
             return "Getting it ready…"
         case .some(0):
-            return "Ready. Show this code to \(who), or send them the link."
+            return "Ready. Show this code to \(who), or send them the link. "
+                + "Come back to Void after sending it, so it can see them join."
         case .some(let remaining):
             if state.isOffline {
                 return "Waiting for the network. The code will work once Void is online."
             }
             // One record leaves per five-second slot.
             let seconds = max(5, remaining * 5)
-            return "Getting it ready — about \(seconds) seconds. They can scan it now and wait."
+            return "Getting it ready — about \(seconds) seconds. Keep Void open until then. "
+                + "They can scan it now and wait; the link can be sent once it's ready."
         }
     }
 
@@ -475,7 +510,7 @@ private struct NewContactView: View {
                     }
                     Button("Cancel", role: .cancel) { state.cancelOpenedInvite() }
                 } footer: {
-                    Text("This usually takes a few seconds, and up to a minute if they have only just made it.")
+                    Text("This usually takes under a minute. Keep Void open until it's done.")
                 }
             case .ready(let inviterName, let fingerprint):
                 Section {
@@ -527,6 +562,11 @@ private struct NewContactView: View {
                 .listRowInsets(EdgeInsets())
             }
             Section {
+                PasteButton(payloadType: String.self) { strings in
+                    guard let text = strings.first else { return }
+                    Task { @MainActor in state.openInvite(text) }
+                }
+                .accessibilityIdentifier("pasteInviteButton")
                 TextField("void://…", text: $pastedLink)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -540,6 +580,8 @@ private struct NewContactView: View {
                 .accessibilityIdentifier("openLinkButton")
             } header: {
                 Text("Or paste their link")
+            } footer: {
+                Text("The whole message they sent is fine; Void finds the link in it. Keep Void open while it connects.")
             }
         }
     }

@@ -33,11 +33,13 @@
 //
 //  - There is no lock screen, so the duress PIN (`KeyVault.destroy` followed
 //    by `VoidCore.duressDestroy`) is not reachable from the interface yet.
-//  - Ticks run only while the app is in the foreground; iOS suspends it
-//    otherwise (see D-015 on what that means for cover traffic).
+//  - Ticks run only while the app is in the foreground, plus the half
+//    minute or so iOS grants after leaving it; iOS suspends it otherwise
+//    (see D-015 on what that means for cover traffic).
 
 import Foundation
 import SwiftUI
+import UIKit
 
 /// Bootstrap progress for the Tor circuit.
 enum TorStatus {
@@ -160,6 +162,12 @@ final class AppState: ObservableObject {
     private var attaching = false
     private var reconnectPending = false
     private var reconnectDelay: TimeInterval = 5
+    private var reconnectTask: Task<Void, Never>?
+
+    /// The grace iOS gives after the user leaves the app, while it lasts.
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// When the app last left the foreground, if it has not come back since.
+    private var backgroundedAt: Date?
 
     private var callHost: CallHost?
     private var callAudio: CallAudio?
@@ -532,9 +540,9 @@ final class AppState: ObservableObject {
         reconnectPending = true
         let delay = reconnectDelay
         reconnectDelay = min(reconnectDelay * 2, 300)
-        Task { [weak self] in
+        reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             self.reconnectPending = false
             if self.tor == nil {
                 self.connectTor()
@@ -542,6 +550,49 @@ final class AppState: ObservableObject {
                 self.attachRelay()
             }
         }
+    }
+
+    // MARK: Leaving and coming back
+
+    /// The user switched to another app. Adding a contact almost always means
+    /// doing so — to send the link in Messages, or to copy one from there —
+    /// so keep ticking through the grace iOS allows (about thirty seconds):
+    /// enough for an invitation that is still uploading, or one being
+    /// collected, to finish rather than freeze half done.
+    func enteredBackground() {
+        backgroundedAt = Date()
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "app.void.finish-up") {
+            [weak self] in
+            Task { @MainActor in self?.endBackgroundTask() }
+        }
+    }
+
+    /// Back in the foreground. iOS cut the connection while the app was
+    /// suspended, usually without anything noticing, so waiting for a tick to
+    /// time out — and then for the backoff, which may have grown to minutes
+    /// while the phone was away — left the app doing nothing for minutes after
+    /// every return. Reconnect now instead, on a fresh circuit if the app was
+    /// gone long enough for the old one to be dead.
+    func becameActive() {
+        endBackgroundTask()
+        let away = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundedAt = nil
+        reconnectDelay = 5
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectPending = false
+        if tor == nil {
+            if torStatus != .bootstrapping { connectTor() }
+        } else if isOffline || torStatus == .failed || away > 20 {
+            attachRelay()
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     // MARK: Invitations made here (FR-DISC-01)
@@ -598,7 +649,8 @@ final class AppState: ObservableObject {
 
     /// Open a scanned or pasted link and start collecting the invitation.
     func openInvite(_ link: String) {
-        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A whole pasted message, not just the link, is fine.
+        let trimmed = findVoidLink(in: link) ?? link.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if let previous = openedInvite?.fetchId {
             Task { _ = await worker.run { $0.cancelFetch(previous) } }

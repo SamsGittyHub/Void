@@ -1629,6 +1629,55 @@ message each way in it.
 
 ---
 
+## D-036 — Adding a contact survives leaving the app
+
+**Reported:** adding a contact did not work between two physical phones,
+either way round (a scanned code or a sent link). Every earlier end-to-end run
+kept both apps in the foreground throughout; on a phone, adding someone almost
+always means leaving Void — to send the link in Messages, or to copy one from
+there — and iOS suspends an app within seconds of that.
+
+What leaving did, and what changed:
+
+- **The link could be sent before the invitation existed.** "Share link" and
+  "Copy" worked the moment the code appeared, while the invitation was still
+  being parked on the relay at one record per slot (about a minute). Switching
+  apps to send it suspended the upload, and the other person's phone waited
+  for an invitation that was not there, giving up after ten minutes. Now both
+  buttons wait until the invitation is on the relay, and the status line says
+  to keep Void open until then. The QR code still shows at once: scanning in
+  person happens with both apps open, and the collecting phone waits.
+- **Coming back froze the app for minutes.** iOS drops the connection while
+  the app is suspended, without the Tor stream noticing. The first exchange
+  after returning blocked for `void-tor`'s I/O timeout — two minutes — holding
+  the engine; only then did the app learn it was offline, and then it waited
+  out a backoff that could have grown to five minutes. Now the timeout is
+  thirty seconds (the relay answers every frame at once, so a healthy circuit
+  never comes near it), and returning to the foreground resets the backoff
+  and attaches a fresh circuit straight away if the app was gone for more than
+  twenty seconds or was offline.
+- **Leaving cut work off mid-step.** The app now asks iOS for the usual
+  finishing-up grace (about thirty seconds) when it goes to the background,
+  and keeps ticking through it. It is not background messaging: nothing runs
+  after the grace ends, and D-015 is unchanged.
+- **A tapped link opened nothing.** `void://` is now registered, so a link
+  tapped in another app opens Void on the invitation. The shared text says
+  what to do if the messaging app does not make it tappable, and pasting the
+  whole message works: Void finds the link inside it. A Paste button reads
+  the clipboard without iOS's paste prompt.
+- **The scanner said scanning was unavailable on a phone that had never used
+  the camera.** `DataScannerViewController.isAvailable` is false until camera
+  access is granted, and nothing asked for it. The scan sheet now asks, and if
+  access was refused, says so and links to Settings.
+
+**How this was checked.** The two-Simulator run (`scripts/run_ios_e2e.sh`)
+now does what a person does: Ada waits for the code to be ready, goes to the
+home screen for a minute while "sending" the link, and comes back; Bea is
+also away for a minute before pasting the whole message, not just the link.
+Not yet checked on two physical phones.
+
+---
+
 ## Open, and deliberately so
 
 **PRD §13.3 — who runs the relays.** Not resolved. The code supports any
