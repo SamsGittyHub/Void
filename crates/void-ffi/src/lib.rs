@@ -968,9 +968,12 @@ pub unsafe extern "C" fn void_engine_cancel_invite(
 ///                         3 = an invitation the user opened is ready to confirm
 ///                         4 / 5 / 6 = one the user opened could not be used:
 ///                                     expired / invalid / never arrived
-///   raw(id : 16)          our invitation's id (1, 2) or the fetch id (3–6)
+///                         7 = a contact confirmed the session this side sends
+///                             on: whoever we connected with has us (D-038)
+///   raw(id : 16)          our invitation's id (1, 2) or the fetch id (3–6);
+///                         zero for 7
 ///   raw(fingerprint : 32) kind 1: the new contact; kind 3: who made the
-///                         invitation; otherwise zero
+///                         invitation; kind 7: the contact; otherwise zero
 ///   u16 LE(name_len)      || raw(name)      kind 1: the contact's local name;
 ///                                           kind 3: the name the invitation
 ///                                           carried; otherwise empty
@@ -1048,6 +1051,15 @@ fn encode_contact_events(events: &[void_client::engine::ContactEvent]) -> Vec<u8
                 out.extend_from_slice(&0u16.to_le_bytes());
                 out.extend_from_slice(&0u32.to_le_bytes());
             }
+            ContactEvent::Confirmed {
+                contact_fingerprint,
+            } => {
+                out.push(7u8);
+                out.extend_from_slice(&[0u8; 16]);
+                out.extend_from_slice(contact_fingerprint);
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
         }
     }
     out
@@ -1106,7 +1118,8 @@ pub unsafe extern "C" fn void_engine_open_invite(
 /// `first_message` may be empty, to connect without saying anything yet —
 /// the other side shows nothing for it. `now` is in seconds.
 ///
-/// Returns `AlreadyConnected` if this person is already a contact, `OwnInvite`
+/// Returns `AlreadyConnected` if this person is already a contact the user has
+/// heard from — ask, then call [`void_engine_confirm_invite_again`] — `OwnInvite`
 /// for the user's own invitation, and `Expired` if it expired while the user
 /// was deciding.
 ///
@@ -1122,6 +1135,54 @@ pub unsafe extern "C" fn void_engine_confirm_invite(
     first_message: *const c_char,
     now: u64,
     out_fingerprint: *mut u8,
+) -> VoidStatus {
+    confirm_fetched(
+        engine,
+        fetch_id,
+        local_name,
+        first_message,
+        now,
+        out_fingerprint,
+        false,
+    )
+}
+
+/// [`void_engine_confirm_invite`] for someone who is already a contact, once
+/// the user has said to connect again — because the other person does not
+/// see them, for instance after reinstalling. The session it replaces is kept
+/// until both ends agree (D-038), so connecting again by mistake costs
+/// nothing. An empty `local_name` keeps the name the contact already has.
+///
+/// # Safety
+/// As [`void_engine_confirm_invite`].
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_confirm_invite_again(
+    engine: *mut VoidEngine,
+    fetch_id: *const u8,
+    local_name: *const c_char,
+    first_message: *const c_char,
+    now: u64,
+    out_fingerprint: *mut u8,
+) -> VoidStatus {
+    confirm_fetched(
+        engine,
+        fetch_id,
+        local_name,
+        first_message,
+        now,
+        out_fingerprint,
+        true,
+    )
+}
+
+unsafe fn confirm_fetched(
+    engine: *mut VoidEngine,
+    fetch_id: *const u8,
+    local_name: *const c_char,
+    first_message: *const c_char,
+    now: u64,
+    out_fingerprint: *mut u8,
+    again: bool,
 ) -> VoidStatus {
     if engine.is_null()
         || fetch_id.is_null()
@@ -1146,7 +1207,12 @@ pub unsafe extern "C" fn void_engine_confirm_invite(
         let Ok(mut guard) = (*engine).inner.lock() else {
             return VoidStatus::Internal;
         };
-        match guard.confirm_invite(&id, local_name, first_message, now) {
+        let result = if again {
+            guard.confirm_invite_again(&id, local_name, first_message, now)
+        } else {
+            guard.confirm_invite(&id, local_name, first_message, now)
+        };
+        match result {
             Ok(fingerprint) => {
                 std::ptr::copy_nonoverlapping(fingerprint.as_ptr(), out_fingerprint, 32);
                 VoidStatus::Ok
@@ -1154,6 +1220,56 @@ pub unsafe extern "C" fn void_engine_confirm_invite(
             Err(e) => client_status(e),
         }
     })
+}
+
+/// How many records still wait to go out to one contact — right after
+/// connecting with their invitation, the handshake leaving, which the app
+/// shows so nobody puts their phone away halfway. -1 on a bad argument.
+///
+/// # Safety
+/// `engine` must be valid and `fingerprint` must point to 32 readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_pending_records(
+    engine: *const VoidEngine,
+    fingerprint: *const u8,
+) -> i32 {
+    if engine.is_null() || fingerprint.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut fp = [0u8; 32];
+        std::ptr::copy_nonoverlapping(fingerprint, fp.as_mut_ptr(), 32);
+        let Ok(guard) = (*engine).inner.lock() else {
+            return -1;
+        };
+        i32::try_from(guard.pending_records_for(&fp)).unwrap_or(i32::MAX)
+    }))
+    .unwrap_or(-1)
+}
+
+/// 1 if anything from this contact has arrived on the session the user sends
+/// on — for someone who connected with the contact's invitation, that the
+/// contact has accepted it — 0 if not, -1 on a bad argument.
+///
+/// # Safety
+/// `engine` must be valid and `fingerprint` must point to 32 readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_heard_from(
+    engine: *const VoidEngine,
+    fingerprint: *const u8,
+) -> i32 {
+    if engine.is_null() || fingerprint.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut fp = [0u8; 32];
+        std::ptr::copy_nonoverlapping(fingerprint, fp.as_mut_ptr(), 32);
+        let Ok(guard) = (*engine).inner.lock() else {
+            return -1;
+        };
+        i32::from(guard.has_heard_from(&fp))
+    }))
+    .unwrap_or(-1)
 }
 
 /// Stop waiting for an invitation the user opened.
@@ -4384,6 +4500,9 @@ mod tests {
             ContactEvent::InviteExpired {
                 invite_id: [3u8; 16],
             },
+            ContactEvent::Confirmed {
+                contact_fingerprint: [4u8; 32],
+            },
         ]);
         let decoded = decode_contact_events(&encoded);
         assert_eq!(
@@ -4391,6 +4510,7 @@ mod tests {
             vec![
                 (1, [1u8; 16], [2u8; 32], "Ada".to_string(), "hi".to_string()),
                 (2, [3u8; 16], [0u8; 32], String::new(), String::new()),
+                (7, [0u8; 16], [4u8; 32], String::new(), String::new()),
             ]
         );
     }

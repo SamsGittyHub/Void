@@ -14,7 +14,9 @@ use void_proto::queue::QueueId;
 use void_proto::wake::{WakeRegistration, MAX_PUSH_DELAY_SECONDS};
 
 use crate::blobs::BlobStore;
-use crate::protocol::{BlobGet, BlobPut, Delivery, Frame, FrameType, Retrieve, FRAME_SIZE};
+use crate::protocol::{
+    BlobGet, BlobPut, Collect, Delivery, Frame, FrameType, Retrieve, FRAME_SIZE,
+};
 use crate::store::{Config, QueueStore};
 use crate::{RelayError, RelayResult};
 
@@ -76,6 +78,7 @@ impl Relay {
             FrameType::Deposit => self.handle_deposit(request, now),
             FrameType::Challenge => self.handle_challenge(request, now),
             FrameType::Retrieve => self.handle_retrieve(request, now),
+            FrameType::Collect => self.handle_collect(request, now),
             FrameType::WakeRegister => self.handle_wake_register(request, now),
             FrameType::BlobPut => self.handle_blob_put(request, now),
             FrameType::BlobGet => self.handle_blob_get(request, now),
@@ -187,6 +190,35 @@ impl Relay {
                 let d = Delivery {
                     sealed: Vec::new(),
                     remaining: 0,
+                };
+                Ok(Frame::new(FrameType::Delivery, d.encode()))
+            }
+            Err(_) => Ok(Frame::new(FrameType::Refuse, Vec::new())),
+        }
+    }
+
+    /// D-037: deliver the head of a queue without deleting it, deleting
+    /// instead the record the client acknowledges. Answered exactly as
+    /// `Retrieve` is — a `Delivery`, empty or not, or a reasonless `Refuse` —
+    /// so the two are indistinguishable on the wire.
+    fn handle_collect(&self, request: &Frame, now: u64) -> RelayResult<Frame> {
+        let req = Collect::decode(&request.body)?;
+        let result = {
+            let mut store = self.store.lock().map_err(|_| RelayError::Io)?;
+            store.collect(req.queue_id, &req.challenge, &req.ack, now, || {
+                void_proto::queue::verify_retrieval_proof(
+                    &req.queue_id,
+                    &req.retrieval_public,
+                    &req.challenge,
+                    &req.proof,
+                )
+            })
+        };
+        match result {
+            Ok((record, behind)) => {
+                let d = Delivery {
+                    sealed: record.map(|r| r.sealed).unwrap_or_default(),
+                    remaining: u32::try_from(behind).unwrap_or(u32::MAX),
                 };
                 Ok(Frame::new(FrameType::Delivery, d.encode()))
             }
@@ -464,6 +496,97 @@ mod tests {
         )
         .unwrap();
         assert_eq!(opened.body, b"end to end");
+    }
+
+    fn collect_acked(r: &Relay, secret: &QueueSecret, ack: [u8; 32], now: u64) -> Frame {
+        let q = secret.queue_id();
+        let ch = r
+            .handle(&Frame::new(FrameType::Challenge, q.to_vec()), now)
+            .unwrap();
+        let mut challenge = [0u8; 32];
+        challenge.copy_from_slice(&ch.body);
+        r.handle(
+            &Frame::new(
+                FrameType::Collect,
+                Collect {
+                    queue_id: q,
+                    challenge,
+                    retrieval_public: secret.retrieval_public(),
+                    proof: secret.prove_retrieval(&challenge),
+                    ack,
+                }
+                .encode(),
+            ),
+            now,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_lost_delivery_is_delivered_again_over_the_frame_protocol() {
+        use crate::protocol::{record_digest, NO_ACK};
+        let r = relay();
+        let secret = qsecret(3);
+        let q = secret.queue_id();
+        r.handle(&deposit_frame(q), 0).unwrap();
+        r.handle(&deposit_frame(q), 0).unwrap();
+
+        let first = collect_acked(&r, &secret, NO_ACK, 0);
+        assert_eq!(first.kind, FrameType::Delivery);
+        let first = Delivery::decode(&first.body).unwrap();
+        assert_eq!(first.remaining, 1);
+        // Pretend that answer never arrived: the same record comes back.
+        let again = Delivery::decode(&collect_acked(&r, &secret, NO_ACK, 0).body).unwrap();
+        assert_eq!(again, first);
+
+        let ack = record_digest(&first.sealed);
+        let second = Delivery::decode(&collect_acked(&r, &secret, ack, 0).body).unwrap();
+        assert_eq!(
+            (second.sealed.len(), second.remaining),
+            (SEALED_RECORD_SIZE, 0)
+        );
+        let done =
+            Delivery::decode(&collect_acked(&r, &secret, record_digest(&second.sealed), 0).body)
+                .unwrap();
+        assert!(done.sealed.is_empty());
+        // And a plain `Retrieve` still works for clients that predate D-037.
+        r.handle(&deposit_frame(q), 0).unwrap();
+        let old = Delivery::decode(&collect(&r, &secret, 0).body).unwrap();
+        assert_eq!(old.sealed.len(), SEALED_RECORD_SIZE);
+        let empty = Delivery::decode(&collect(&r, &secret, 0).body).unwrap();
+        assert!(empty.sealed.is_empty());
+    }
+
+    #[test]
+    fn a_collect_with_a_bad_proof_is_refused_like_a_retrieve() {
+        use crate::protocol::NO_ACK;
+        let r = relay();
+        let secret = qsecret(4);
+        let q = secret.queue_id();
+        r.handle(&deposit_frame(q), 0).unwrap();
+        let ch = r
+            .handle(&Frame::new(FrameType::Challenge, q.to_vec()), 0)
+            .unwrap();
+        let mut challenge = [0u8; 32];
+        challenge.copy_from_slice(&ch.body);
+        let resp = r
+            .handle(
+                &Frame::new(
+                    FrameType::Collect,
+                    Collect {
+                        queue_id: q,
+                        challenge,
+                        retrieval_public: secret.retrieval_public(),
+                        proof: [0u8; 64],
+                        ack: NO_ACK,
+                    }
+                    .encode(),
+                ),
+                0,
+            )
+            .unwrap();
+        assert_eq!(resp.kind, FrameType::Refuse);
+        assert!(resp.body.is_empty());
     }
 
     #[test]

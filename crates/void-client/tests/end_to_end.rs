@@ -534,7 +534,8 @@ fn a_cancelled_invite_is_never_answered() {
     );
 
     // Alice opens it anyway. Nothing was parked, so nothing arrives, and she
-    // is told so rather than left waiting forever.
+    // is told so rather than left waiting forever — once the longest an
+    // invitation could still turn up has passed.
     let fetch = alice.open_invite(&invite.link, 0).unwrap();
     let mut failed = None;
     let mut t = 0u64;
@@ -547,6 +548,10 @@ fn a_cancelled_invite_is_never_answered() {
         }
         t += PAD_INTERVAL_MS;
     }
+    assert_eq!(failed, None, "still waiting: its maker may yet park it");
+    let later = (void_client::engine::INVITE_FETCH_TIMEOUT_SECONDS + 1) * 1000;
+    alice.tick(later).unwrap();
+    failed = alice.take_contact_events().into_iter().next();
     assert_eq!(
         failed,
         Some(ContactEvent::InviteFailed {

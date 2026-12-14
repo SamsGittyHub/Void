@@ -59,6 +59,8 @@ struct ShownInvite: Equatable {
     var uploadRemaining: Int?
     /// Set once someone accepts it, to the name they now have here.
     var joinedName: String?
+    /// And who they are.
+    var joinedFingerprint: Data?
     var expired = false
 }
 
@@ -67,11 +69,31 @@ struct OpenedInvite: Equatable {
     enum Stage: Equatable {
         case fetching
         case ready(inviterName: String, fingerprint: Data)
+        /// From someone the user is already connected with and has heard from.
+        /// Connecting again is offered, not done: it is only needed when the
+        /// other person does not see them.
+        case alreadyConnected(name: String, fingerprint: Data)
         case failed(String)
     }
 
     let fetchId: Data
     var stage: Stage
+    /// When it was opened, so the screen can say more the longer it waits.
+    var openedAt = Date()
+}
+
+/// After "Connect": the handshake leaving this phone, then the other side
+/// confirming they have it (D-038). Shown until then, so nobody puts their
+/// phone away halfway and the other person never sees them join.
+struct ConnectingContact: Equatable {
+    let fingerprint: Data
+    let name: String
+    /// Records still to leave this phone. `nil` until the first tick reports.
+    var remaining: Int?
+    /// The most there were, for the progress bar.
+    var total = 1
+    /// They have the session: connected both ways.
+    var confirmed = false
 }
 
 @MainActor
@@ -99,6 +121,11 @@ final class AppState: ObservableObject {
     @Published var inviteName = ""
     /// The invitation the user is opening, if any.
     @Published private(set) var openedInvite: OpenedInvite?
+    /// The contact the user just connected with, while that finishes.
+    @Published private(set) var connecting: ConnectingContact?
+    /// A conversation the chat list should open: set from the add-contact
+    /// screen, cleared by the list once it has.
+    @Published var chatToOpen: Data?
 
     /// The call in progress, if any. At most one: the engine answers a second
     /// offer with "busy".
@@ -157,6 +184,8 @@ final class AppState: ObservableObject {
     private let worker: CoreQueue
     private var tickTimer: CoreQueue.Timer?
     private let watchedInvites = WatchedInvites()
+    /// The contact whose handshake progress the tick should report.
+    private let watchedConnection = WatchedInvites()
 
     private var tor: TorClient?
     private var attaching = false
@@ -260,6 +289,7 @@ final class AppState: ObservableObject {
     /// slots (D-025); there is no separate timer for them.
     private func startTicking() {
         let watched = watchedInvites
+        let watchedConnection = watchedConnection
         tickTimer = worker.makeTimer(every: 1) { [weak self] core in
             let outcome = core.tick(nowMs: Clock.nowMs)
             let contactEvents = core.takeContactEvents()
@@ -294,6 +324,18 @@ final class AppState: ObservableObject {
             for id in watched.ids {
                 uploads[id] = core.inviteUploadRemaining(id)
             }
+            var connection: (fingerprint: Data, remaining: Int, heard: Bool)?
+            if let fingerprint = watchedConnection.ids.first {
+                connection = (
+                    fingerprint, core.pendingRecords(for: fingerprint), core.heardFrom(fingerprint)
+                )
+            }
+            // An invitation from someone the user already hears from is shown
+            // as "already connected", not as a fresh one to accept.
+            var readyHeard: [Data: Bool] = [:]
+            for case .inviteReady(_, let fingerprint, _) in contactEvents {
+                readyHeard[fingerprint] = core.heardFrom(fingerprint)
+            }
             let update = TickUpdate(
                 outcome: outcome,
                 contactEvents: contactEvents,
@@ -301,7 +343,9 @@ final class AppState: ObservableObject {
                 contacts: contacts,
                 groups: groups,
                 histories: histories,
-                inviteUploads: uploads
+                inviteUploads: uploads,
+                connection: connection,
+                readyHeard: readyHeard
             )
             Task { @MainActor in self?.apply(update) }
         }
@@ -315,6 +359,8 @@ final class AppState: ObservableObject {
         let groups: [GroupSummary]?
         let histories: [Data: [StoredMessage]]
         let inviteUploads: [Data: Int?]
+        let connection: (fingerprint: Data, remaining: Int, heard: Bool)?
+        let readyHeard: [Data: Bool]
     }
 
     private func apply(_ update: TickUpdate) {
@@ -345,8 +391,15 @@ final class AppState: ObservableObject {
         for (id, remaining) in update.inviteUploads where shownInvite?.id == id {
             shownInvite?.uploadRemaining = remaining
         }
+        if let connection = update.connection, connecting?.fingerprint == connection.fingerprint {
+            connecting?.remaining = connection.remaining
+            connecting?.total = max(connecting?.total ?? 1, connection.remaining)
+            if connection.heard {
+                confirmConnection(connection.fingerprint)
+            }
+        }
         for event in update.contactEvents {
-            handle(event)
+            handle(event, readyHeard: update.readyHeard)
         }
         for event in update.callEvents {
             handle(event)
@@ -652,13 +705,17 @@ final class AppState: ObservableObject {
         // A whole pasted message, not just the link, is fine.
         let trimmed = findVoidLink(in: link) ?? link.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if let previous = openedInvite?.fetchId {
-            Task { _ = await worker.run { $0.cancelFetch(previous) } }
-        }
+        let previous = openedInvite?.fetchId
         Task {
             do {
                 let fetchId = try await worker.attempt {
                     try $0.openInvite(link: trimmed, now: Clock.nowSeconds)
+                }
+                // The same code scanned again — or tapped again — is the same
+                // fetch, and keeps what it has collected. Only a different one
+                // replaces it.
+                if let previous, previous != fetchId {
+                    _ = await worker.run { $0.cancelFetch(previous) }
                 }
                 // A full link is ready at once; its ready event may already be
                 // queued, so do not overwrite a stage it has set.
@@ -674,32 +731,118 @@ final class AppState: ObservableObject {
     }
 
     /// Connect using the invitation that arrived. `name` may be empty to keep
-    /// the one it carried; `firstMessage` may be empty.
-    func confirmOpenedInvite(name: String, firstMessage: String) {
-        guard let opened = openedInvite, case .ready = opened.stage else { return }
+    /// the one it carried; `firstMessage` may be empty. `again` connects with
+    /// someone already a contact, after the user said to.
+    ///
+    /// The sheet stays open afterwards, showing the handshake leave and then
+    /// the other side confirm: the step most often lost was someone putting
+    /// their phone away the moment they tapped Connect.
+    func confirmOpenedInvite(name: String, firstMessage: String, again: Bool = false) {
+        guard let opened = openedInvite else { return }
+        let inviterName: String
+        switch opened.stage {
+        case .ready(let invited, _): inviterName = invited
+        case .alreadyConnected(let known, _) where again: inviterName = known
+        default: return
+        }
         let localName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
             do {
-                let (fingerprint, contacts, history) = try await worker.attempt {
-                    core -> (Data, [VoidCore.ContactSummary], [StoredMessage]) in
-                    let fingerprint = try core.confirmInvite(
-                        fetchId: opened.fetchId,
-                        localName: localName,
-                        firstMessage: message,
-                        now: Clock.nowSeconds
+                let (fingerprint, contacts, history, remaining) = try await worker.attempt {
+                    core -> (Data, [VoidCore.ContactSummary], [StoredMessage], Int) in
+                    let fingerprint =
+                        again
+                        ? try core.confirmInviteAgain(
+                            fetchId: opened.fetchId, localName: localName,
+                            firstMessage: message, now: Clock.nowSeconds)
+                        : try core.confirmInvite(
+                            fetchId: opened.fetchId, localName: localName,
+                            firstMessage: message, now: Clock.nowSeconds)
+                    return (
+                        fingerprint, core.contacts, core.messages(with: fingerprint),
+                        core.pendingRecords(for: fingerprint)
                     )
-                    return (fingerprint, core.contacts, core.messages(with: fingerprint))
                 }
                 openedInvite = nil
                 applyHistory(history, for: fingerprint)
                 applyContacts(contacts)
-                showingNewContact = false
+                let shown = localName.isEmpty ? inviterName : localName
+                connecting = ConnectingContact(
+                    fingerprint: fingerprint, name: shown.isEmpty ? "them" : shown,
+                    remaining: remaining, total: max(1, remaining))
+                watchedConnection.removeAll()
+                watchedConnection.insert(fingerprint)
+            } catch VoidError.alreadyConnected {
+                if case .ready(let invited, let fingerprint) = opened.stage {
+                    openedInvite?.stage = .alreadyConnected(
+                        name: knownName(fingerprint) ?? invited, fingerprint: fingerprint)
+                }
             } catch {
                 openedInvite = nil
                 lastError = error.localizedDescription
             }
         }
+    }
+
+    /// The other side has the session: tell the screen, or the user if the
+    /// screen is gone.
+    private func confirmConnection(_ fingerprint: Data) {
+        guard let current = connecting, current.fingerprint == fingerprint, !current.confirmed else {
+            return
+        }
+        connecting?.confirmed = true
+        connecting?.remaining = 0
+        watchedConnection.remove(fingerprint)
+        if !showingNewContact {
+            show(notice: "You're connected with \(current.name).")
+        }
+    }
+
+    /// The user closed the screen showing the connection finish.
+    func dismissConnecting() {
+        if let current = connecting, !current.confirmed {
+            // Still collected and confirmed in the background; the notice
+            // comes when it is.
+            return
+        }
+        connecting = nil
+        watchedConnection.removeAll()
+    }
+
+    /// Stop showing a connection that is still finishing, to add someone
+    /// else. It finishes regardless; nothing more is said about it.
+    func stopShowingConnection() {
+        connecting = nil
+        watchedConnection.removeAll()
+    }
+
+    /// Open the conversation with whoever the user just connected with, or was
+    /// already connected with.
+    func openConnected(_ fingerprint: Data) {
+        connecting = nil
+        watchedConnection.removeAll()
+        if let opened = openedInvite {
+            Task { _ = await worker.run { $0.cancelFetch(opened.fetchId) } }
+        }
+        openedInvite = nil
+        showingNewContact = false
+        chatToOpen = fingerprint
+    }
+
+    /// The add-contact screen was closed. A code being shown stays valid, an
+    /// invitation being collected keeps being collected — the screen comes
+    /// back when it is ready — and a connection finishing keeps finishing.
+    func newContactScreenClosed() {
+        dismissShownInvite()
+        if case .failed = openedInvite?.stage {
+            cancelOpenedInvite()
+        }
+        dismissConnecting()
+    }
+
+    private func knownName(_ fingerprint: Data) -> String? {
+        contactList.first(where: { $0.fingerprint == fingerprint })?.name
     }
 
     func cancelOpenedInvite() {
@@ -708,13 +851,14 @@ final class AppState: ObservableObject {
         Task { _ = await worker.run { $0.cancelFetch(id) } }
     }
 
-    private func handle(_ event: ContactEvent) {
+    private func handle(_ event: ContactEvent, readyHeard: [Data: Bool] = [:]) {
         switch event {
-        case .added(let inviteId, _, let name, _):
+        case .added(let inviteId, let fingerprint, let name, _):
             watchedInvites.remove(inviteId)
             let who = name.isEmpty ? "Someone" : name
             if shownInvite?.id == inviteId {
                 shownInvite?.joinedName = who
+                shownInvite?.joinedFingerprint = fingerprint
             }
             show(notice: "\(who) accepted your invitation.")
         case .inviteExpired(let inviteId):
@@ -724,13 +868,20 @@ final class AppState: ObservableObject {
             }
         case .inviteReady(let fetchId, let fingerprint, let inviterName):
             if openedInvite?.fetchId == fetchId || openedInvite == nil {
-                openedInvite = OpenedInvite(
-                    fetchId: fetchId, stage: .ready(inviterName: inviterName, fingerprint: fingerprint))
+                let stage: OpenedInvite.Stage =
+                    readyHeard[fingerprint] == true
+                    ? .alreadyConnected(name: knownName(fingerprint) ?? inviterName, fingerprint: fingerprint)
+                    : .ready(inviterName: inviterName, fingerprint: fingerprint)
+                openedInvite = OpenedInvite(fetchId: fetchId, stage: stage)
+                // Collected while the screen was closed: bring it back.
+                if !showingNewContact { showingNewContact = true }
             }
         case .inviteFailed(let fetchId, let reason):
             if openedInvite?.fetchId == fetchId {
                 openedInvite?.stage = .failed(reason.explanation)
             }
+        case .confirmed(let fingerprint):
+            confirmConnection(fingerprint)
         }
     }
 
@@ -1529,6 +1680,12 @@ private final class WatchedInvites: @unchecked Sendable {
     func remove(_ id: Data) {
         lock.lock()
         set.remove(id)
+        lock.unlock()
+    }
+
+    func removeAll() {
+        lock.lock()
+        set.removeAll()
         lock.unlock()
     }
 }

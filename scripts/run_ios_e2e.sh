@@ -8,6 +8,12 @@
 #   scripts/run_ios_e2e.sh             build for testing, then run
 #   scripts/run_ios_e2e.sh --no-build  run the last build again
 #
+# E2E_MODE=qr (the default) adds the contact by scanning a code, in person;
+# E2E_MODE=link by sending the link from another app and pasting it.
+# E2E_STOP=contact ends the run once the two have exchanged a message each
+# way — the part that is about adding a contact — instead of going on to
+# files, a group and calls.
+#
 # Each run starts both sides from new identities, and leaves what it saw in
 # .e2e/<run>/ (gitignored): each side's log, its screenshots, and the
 # xcodebuild output and result bundle.
@@ -88,6 +94,7 @@ echo "Watch it: tail -f $OUT/log-ada.txt $OUT/log-bea.txt"
 side() {
   local name="$1" id="$2" test="$3"
   TEST_RUNNER_E2E_DIR="$OUT" TEST_RUNNER_E2E_RELAY="$RELAY" TEST_RUNNER_E2E_RUN="$RUN" \
+    TEST_RUNNER_E2E_MODE="${E2E_MODE:-qr}" TEST_RUNNER_E2E_STOP="${E2E_STOP:-}" \
     xcodebuild test-without-building -xctestrun "$XCTESTRUN" -destination "id=$id" \
     -only-testing:"VoidUITests/EndToEndUITests/$test" \
     -resultBundlePath "$OUT/$name.xcresult" >"$OUT/$name-xcodebuild.log" 2>&1

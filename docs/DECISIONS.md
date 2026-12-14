@@ -1678,6 +1678,115 @@ Not yet checked on two physical phones.
 
 ---
 
+## D-037 — The relay keeps a record until the client says it arrived
+
+**Problem.** `Retrieve` deleted a record as it handed it over. If the answer
+never reached the client — a circuit that died, a phone that slept, a thirty-
+second I/O timeout — the record was gone, and nothing anywhere knew. A parked
+invitation and a handshake are each about a dozen records; losing any one lost
+the contact, permanently and silently. On a phone, over Tor, that is not rare.
+
+**Decision.** A new frame, `Collect` (type 14): the client names, by digest,
+the record it received last; the relay deletes that one and hands over the next
+without deleting it. The client processes each record, and flushes anything it
+stashed, before the request that acknowledges it goes out. A lost answer costs a
+second delivery; the client recognises the repeat by its digest and processes
+it once. An acknowledgement that matches nothing is ignored, so retrying is
+always safe. The relay learns nothing new — it could compute the digest itself
+— and keeps no per-delivery state.
+
+`Retrieve` still works, for clients from before this. A client meeting a relay
+from before this gets `Refuse` to its first `Collect`, asks once with
+`Retrieve`, and collects from that relay the old way for the rest of the
+connection; so the app and the relay can be updated in either order.
+
+**Also: an opened invitation keeps what it collected.** Every fragment of a
+parked invitation is stored as it arrives (`FragmentSource::Fetch`) and kept
+until the invitation is used. Cancelling, scanning the same code again, or a
+restart used to throw those away — and the relay, having handed them over,
+would not hand them over again, so the second attempt waited forever. Now
+opening the same link again starts from what is stored. And the scanning side
+waits for an invitation as long as one can be valid (a day), not ten minutes:
+the code's maker putting their phone away before it finished parking made the
+wait run out, and it finishes as soon as their Void is open again.
+
+---
+
+## D-038 — Two sessions with one contact are settled, not dropped
+
+**Problem.** A new session with someone who is already a contact replaced the
+old one on this side only. Two people scanning each other's code at once each
+replaced the session the other was about to use: both ends listed each other,
+and no message ever arrived either way. Someone who scanned a code whose maker
+then withdrew it held a session the other side never would — and was then
+refused (`AlreadyConnected`) when trying again with a new code.
+
+**Decision.** The replaced session is kept as a *standby*: still collected
+from, never sent on. Whatever arrives on it is delivered. When something
+arrives on the standby, the other side holds it and is using it, and both ends
+settle on one session the same way: the one with the lower session id
+(a hash both compute from the session's queue pair), unless the primary has
+never heard back at all, in which case the standby, which just did. Each end
+then sends a `Confirm` (content kind 5) on the session it settled on. A
+`Confirm` arriving on a primary that is the lower id means the other end is
+there for good — nobody steps down from the lower one — and the standby is
+dropped after one more full collection: the other end's outbox goes out in
+order, so whatever it sent on the standby before confirming is already on the
+relay by then, however long either phone was away. (A ten-minute grace was
+tried first; the randomised trials found a phone away longer than that with a
+message still queued.) A standby never heard on is kept until its handshake
+could no longer be accepted (three days), then dropped.
+
+`Confirm` also goes out from whoever accepts a handshake, so the person who
+scanned a code is told they are connected — not just that their half left.
+Connecting again with someone this side has heard from asks first
+(`confirm_invite_again`); with someone it never heard from, it is a retry and
+just happens. Intro queues are collected oldest invitation first, so two
+handshakes from one person collected together leave the session they made
+last.
+
+**How this was checked.** `crates/void-client/tests/adding_contacts.rs`: two
+persisted engines and a relay, with requests and answers lost on the way
+(including after the relay acted), cancelling and rescanning, restarts
+mid-way, both people scanning each other, retrying the other way round after a
+withdrawn code, and a second code while the first handshake waits — with
+phones away for up to twenty minutes at a time. A trial passes only if, at the
+end, a message each way arrives. Run as 10,000 randomised trials; and 1,000 of
+both people scanning each other with both phones away three-quarters of the
+time and one exchange in eight lost.
+
+---
+
+## D-039 — The scanner and the code are built for one phone reading another
+
+**The scanner** now drives the camera through AVFoundation instead of
+VisionKit's `DataScannerViewController`, which needs an A12 or later, which
+this app never restarted after an interruption — a call, a notification
+banner, Control Center — and which leaves the choice of lens and focus to
+itself. Every frame is
+read by both AVFoundation's QR reader and Vision's; the back camera is the
+kind that switches to its ultra-wide lens for a close subject where there is
+one, or else zoomed by Apple's recipe so that a code filling the frame is also
+far enough away to focus; an interruption pauses and resumes it; a code that
+isn't Void's says so. The Simulator has no camera, so in debug builds
+`VOID_TEST_SCAN_IMAGE` gives the scanner a picture to read instead, through
+the same decoder; the two-Simulator run uses it with a screenshot of the other
+phone's code.
+
+**The code** is black on white whatever the appearance, with the four-module
+white margin the QR standard asks for (CoreImage's generator leaves one), every
+module a whole number of pixels, larger on screen, untouched by Smart Invert,
+and shown at full screen brightness, as Wallet does. Error correction stays at
+M: against glare, L, M and Q read the same share of damaged pictures, and Q's
+denser code read fewer small ones.
+
+**Both phones stay awake** while the add-contact screen is open, and after
+"Connect" the screen stays, showing the reply leave and then the other side
+confirm, instead of closing at once — the step most often lost was a phone put
+away the moment Connect was tapped.
+
+---
+
 ## Open, and deliberately so
 
 **PRD §13.3 — who runs the relays.** Not resolved. The code supports any

@@ -192,8 +192,11 @@ fn wait_for_contact(engine: &mut Engine) {
                     std::process::exit(1);
                 }
                 // Only an invitation this side opens produces these, and the
-                // inviting side opens none.
-                ContactEvent::InviteReady { .. } | ContactEvent::InviteFailed { .. } => {}
+                // inviting side opens none; and a confirmation comes to the
+                // side that scanned, not the one that invited.
+                ContactEvent::InviteReady { .. }
+                | ContactEvent::InviteFailed { .. }
+                | ContactEvent::Confirmed { .. } => {}
             }
         }
     }

@@ -257,10 +257,8 @@ impl Invite {
 
     /// Parse a `void://` link.
     pub fn from_link(link: &str) -> Result<Invite> {
-        let trimmed = link.trim();
-        let rest = trimmed
-            .strip_prefix(LINK_PREFIX)
-            .ok_or(ProtoError::Malformed)?;
+        let rest =
+            strip_prefix_ignoring_case(link.trim(), LINK_PREFIX).ok_or(ProtoError::Malformed)?;
         let (ct_part, key_part) = rest.split_once('#').ok_or(ProtoError::Malformed)?;
         let ciphertext = base32_decode(ct_part).ok_or(ProtoError::Malformed)?;
         let key_bytes = base32_decode(key_part).ok_or(ProtoError::Malformed)?;
@@ -290,6 +288,22 @@ impl Drop for Invite {
 
 /// URL scheme prefix for short invitation links.
 pub const SHORT_LINK_PREFIX: &str = "void://i/";
+
+/// `s` without `prefix`, matched without regard to ASCII case. A link that
+/// went through a QR reader, a keyboard, or a messaging app may come back as
+/// `VOID://I/...`; every part of it after the scheme is case-folded or
+/// case-insensitive already, so the scheme should be too.
+fn strip_prefix_ignoring_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+/// Whether `link` is a short invitation link, in any letter case.
+#[must_use]
+pub fn is_short_link(link: &str) -> bool {
+    strip_prefix_ignoring_case(link.trim(), SHORT_LINK_PREFIX).is_some()
+}
 
 /// Longest relay address a short link carries.
 pub const MAX_RELAY_LEN: usize = 255;
@@ -410,9 +424,7 @@ impl ShortInvite {
     /// Parse a short link. The relay part is case-folded, since a QR reader or
     /// a keyboard may have uppercased it.
     pub fn from_link(link: &str) -> Result<ShortInvite> {
-        let rest = link
-            .trim()
-            .strip_prefix(SHORT_LINK_PREFIX)
+        let rest = strip_prefix_ignoring_case(link.trim(), SHORT_LINK_PREFIX)
             .ok_or(ProtoError::Malformed)?;
         let (relay, secret_part) = rest.split_once('#').ok_or(ProtoError::Malformed)?;
         let relay = relay.to_ascii_lowercase();
@@ -435,6 +447,27 @@ impl ShortInvite {
 mod tests {
     use super::*;
     use crate::identity::Identity;
+
+    #[test]
+    fn a_short_link_survives_being_uppercased_or_wrapped() {
+        let short = ShortInvite::generate("abc.onion:9443").unwrap();
+        let link = short.to_link();
+        let shouted = link.to_ascii_uppercase();
+        assert!(is_short_link(&shouted));
+        let back = ShortInvite::from_link(&shouted).unwrap();
+        assert_eq!(back.relay, "abc.onion:9443");
+        assert_eq!(back.link_key(), short.link_key());
+        // Broken across lines by a mail client.
+        let (head, tail) = link.split_at(link.len() - 10);
+        let wrapped = alloc::format!("{head}\n{tail}");
+        assert_eq!(
+            ShortInvite::from_link(&wrapped).unwrap().link_key(),
+            short.link_key()
+        );
+        assert!(!is_short_link("void://c/abc"));
+        assert!(!is_short_link("vo"));
+        assert!(!is_short_link("ẞvoid://i/"));
+    }
 
     fn bundle() -> PrekeyBundle {
         let id = Identity::from_seeds(&[1u8; 32], &[2u8; 32], &[3u8; 32]);

@@ -26,7 +26,7 @@ use void_proto::queue::{DepositKey, QueueId, QueueSecret, DEFAULT_TTL_SECONDS};
 use void_proto::ratchet::{Message as RatchetMessage, Ratchet};
 use void_proto::record::{self, Reassembler, Record, RecordKind, RECORD_SIZE};
 use void_proto::wire::{Reader, Writer};
-use void_relay::protocol::{Delivery, Frame, FrameType, Retrieve};
+use void_relay::protocol::{record_digest, Collect, Delivery, Frame, FrameType, Retrieve, NO_ACK};
 use void_store::db::{Kind, Store};
 use void_store::model::{
     Contact, DeliveryState, Direction, Group, Settings, StoredMessage, TrustState,
@@ -48,10 +48,64 @@ mod groups;
 pub struct Session {
     /// The peer.
     pub contact: Contact,
-    /// The ratchet and the per-direction queues.
+    /// The ratchet and the per-direction queues. Everything sent to this
+    /// contact goes out on this one.
     pub established: Established,
     /// Reassembles fragmented incoming payloads.
     reassembler: Reassembler,
+    /// A second session with the same contact, while both may be in use
+    /// (D-038). Collected from, never sent on.
+    standby: Option<Standby>,
+}
+
+/// The other session, when two with one contact are in play (D-038).
+///
+/// Two handshakes can cross — both people scanned each other's code — or a
+/// session can be replaced before its handshake was ever answered: someone
+/// scanned a new code because the first attempt looked stuck. Each side then
+/// holds a session the other may or may not have. Dropping the older one, as
+/// the engine used to, left the two ends on different sessions as often as
+/// not, every message after that undeliverable, and nothing on either screen
+/// saying so. Kept as a standby instead, it is still collected from, so
+/// nothing sent on it is lost, until the two ends have settled on one — the
+/// one with the lower session id, a choice both make the same way — or it is
+/// known that the other side never had it.
+struct Standby {
+    established: Established,
+    reassembler: Reassembler,
+    /// Unix seconds before which it is kept even if nothing ever arrives on
+    /// it: until then the other side might still accept the handshake that
+    /// made it.
+    keep_until: u64,
+    /// Set, to when, once the other side is known to have settled on the
+    /// primary; the standby is dropped after its next full collection, which
+    /// picks up anything the other side sent on it before settling.
+    retire_at: Option<u64>,
+    /// Whether a confirmation has gone out on the primary to steer the other
+    /// side onto it. In memory only: sending a second one after a restart
+    /// costs one record.
+    nudged: bool,
+}
+
+/// How long a standby whose handshake was never answered is kept (D-038). An
+/// invitation the app makes is open for a day and its maker accepts
+/// handshakes for [`INVITE_ACCEPT_GRACE_SECONDS`] after that; past both,
+/// nobody can accept the handshake that made it. A day more for clock skew
+/// and phones that were off.
+const STANDBY_KEEP_SECONDS: u64 = 2 * 24 * 60 * 60 + INVITE_ACCEPT_GRACE_SECONDS;
+
+/// An id for one session that both ends compute alike, from the queue pair
+/// the handshake derived: one side's send queue is the other's receive queue.
+/// Never transmitted; used only to pick which of two sessions to keep.
+fn alloc_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn session_id(established: &Established) -> [u8; 32] {
+    let a = established.send_queue.secret();
+    let b = established.recv_queue.secret();
+    let (low, high) = if a <= b { (a, b) } else { (b, a) };
+    void_crypto::blake3::hash_parts(&[b"void/v1/session-id", low, high])
 }
 
 /// A message waiting to be deposited.
@@ -119,6 +173,13 @@ enum FragmentSource {
     Session([u8; 32]),
     /// An invitation's intro queue, by the invitation's id.
     Invite(QueueId),
+    /// An opened invitation's parked body, by its drop queue's id. Kept until
+    /// the invitation is used, so cancelling, scanning the code again, or a
+    /// restart in between finds what was already collected — the relay has
+    /// deleted it and will not hand it over twice.
+    Fetch(QueueId),
+    /// A contact's standby session (D-038), by the contact's fingerprint.
+    Standby([u8; 32]),
 }
 
 impl Persisted {
@@ -164,19 +225,69 @@ fn upsert(
 /// Encode a `Kind::Session` record: the fingerprint it belongs to, plus the
 /// ratchet state. The peer's identity is not repeated here — it is already
 /// the contact's identity in the matching `Kind::Contact` record.
-fn encode_session_record(fingerprint: [u8; 32], ratchet: &Ratchet) -> Vec<u8> {
+///
+/// A standby session (D-038), when there is one, follows: its ratchet, its
+/// queue pair, and when it may be dropped. A record without one is exactly
+/// the format written before standbys existed, so those still load.
+fn encode_session_record(
+    fingerprint: [u8; 32],
+    ratchet: &Ratchet,
+    standby: Option<&Standby>,
+) -> Vec<u8> {
     let mut w = Writer::new();
     w.raw(&fingerprint).bytes32(&ratchet.serialize());
+    if let Some(standby) = standby {
+        let e = &standby.established;
+        w.u8(1)
+            .bytes32(&e.ratchet.serialize())
+            .raw(e.send_queue.secret())
+            .u32(e.send_queue.generation())
+            .raw(e.recv_queue.secret())
+            .u32(e.recv_queue.generation())
+            .u64(standby.keep_until)
+            .u64(standby.retire_at.unwrap_or(0));
+    }
     w.finish()
 }
 
-fn decode_session_record(bytes: &[u8]) -> ClientResult<([u8; 32], Ratchet)> {
+/// A standby session as stored: everything but the peer's identity, which is
+/// the contact's.
+struct StoredStandby {
+    ratchet: Ratchet,
+    send_queue: QueueSecret,
+    recv_queue: QueueSecret,
+    keep_until: u64,
+    retire_at: Option<u64>,
+}
+
+fn decode_session_record(bytes: &[u8]) -> ClientResult<([u8; 32], Ratchet, Option<StoredStandby>)> {
+    let bad = |_| ClientError::Storage;
     let mut r = Reader::new(bytes);
-    let fingerprint = r.array::<32>().map_err(|_| ClientError::Storage)?;
-    let ratchet = Ratchet::deserialize(r.bytes32_max(64 * 1024).map_err(|_| ClientError::Storage)?)
-        .map_err(|_| ClientError::Storage)?;
-    r.finish().map_err(|_| ClientError::Storage)?;
-    Ok((fingerprint, ratchet))
+    let fingerprint = r.array::<32>().map_err(bad)?;
+    let ratchet = Ratchet::deserialize(r.bytes32_max(64 * 1024).map_err(bad)?).map_err(bad)?;
+    let standby = if r.remaining() > 0 {
+        if r.u8().map_err(bad)? != 1 {
+            return Err(ClientError::Storage);
+        }
+        let ratchet = Ratchet::deserialize(r.bytes32_max(64 * 1024).map_err(bad)?).map_err(bad)?;
+        let send_secret = r.array::<32>().map_err(bad)?;
+        let send_generation = r.u32().map_err(bad)?;
+        let recv_secret = r.array::<32>().map_err(bad)?;
+        let recv_generation = r.u32().map_err(bad)?;
+        let keep_until = r.u64().map_err(bad)?;
+        let retire_at = r.u64().map_err(bad)?;
+        Some(StoredStandby {
+            ratchet,
+            send_queue: QueueSecret::from_parts(send_secret, send_generation),
+            recv_queue: QueueSecret::from_parts(recv_secret, recv_generation),
+            keep_until,
+            retire_at: (retire_at != 0).then_some(retire_at),
+        })
+    } else {
+        None
+    };
+    r.finish().map_err(bad)?;
+    Ok((fingerprint, ratchet, standby))
 }
 
 /// Encode a `Kind::Queue` record: the fingerprint it belongs to, plus the
@@ -307,6 +418,12 @@ fn encode_inbox_record(source: FragmentSource, record: &[u8; RECORD_SIZE]) -> Ve
         FragmentSource::Invite(id) => {
             w.u8(2).raw(&id).raw(&[0u8; 16]);
         }
+        FragmentSource::Fetch(id) => {
+            w.u8(3).raw(&id).raw(&[0u8; 16]);
+        }
+        FragmentSource::Standby(fp) => {
+            w.u8(4).raw(&fp);
+        }
     }
     w.raw(record);
     w.finish()
@@ -318,13 +435,16 @@ fn decode_inbox_record(bytes: &[u8]) -> Option<(FragmentSource, Record)> {
     let key = r.array::<32>().ok()?;
     let record = Record::decode(r.raw(RECORD_SIZE).ok()?).ok()?;
     r.finish().ok()?;
+    let short_id = || {
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&key[..16]);
+        id
+    };
     let source = match tag {
         1 => FragmentSource::Session(key),
-        2 => {
-            let mut id = [0u8; 16];
-            id.copy_from_slice(&key[..16]);
-            FragmentSource::Invite(id)
-        }
+        2 => FragmentSource::Invite(short_id()),
+        3 => FragmentSource::Fetch(short_id()),
+        4 => FragmentSource::Standby(key),
         _ => return None,
     };
     Some((source, record))
@@ -385,11 +505,14 @@ pub const CALLER_TIMEOUT_SECONDS: u64 = OFFER_MAX_AGE_SECONDS + RING_TIMEOUT_SEC
 
 /// How long an opened short invitation is waited for before giving up.
 ///
-/// Collection normally takes one retrieval. It takes longer only when the
-/// person who made the invitation is still uploading it — they showed the code
-/// the moment they made it — or is offline, in which case nothing will arrive
-/// until they are back, and saying so is better than waiting forever.
-pub const INVITE_FETCH_TIMEOUT_SECONDS: u64 = 10 * 60;
+/// Collection normally takes one retrieval. It takes longer when the person
+/// who made the invitation is still uploading it — they showed the code the
+/// moment they made it — or put their phone away before it finished, in
+/// which case it arrives once their Void is open again. Giving up sooner than
+/// the invitation itself expires turned that into a failure on the scanning
+/// side, so the wait is as long as an invitation made by the app lasts; the
+/// app says what it is waiting for meanwhile.
+pub const INVITE_FETCH_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
 
 /// Longest local contact name kept, in bytes.
 const MAX_CONTACT_NAME_LEN: usize = 128;
@@ -538,19 +661,13 @@ pub enum ContactEvent {
         /// Why.
         reason: InviteFailure,
     },
-}
-
-/// What one queue retrieval collected.
-struct Collected {
-    /// Every deposit the relay handed over, in order.
-    ///
-    /// The relay deleted each one as it handed it over, so the caller must
-    /// process every one of these — including when `error` is set. A retrieval
-    /// that dropped what it had already collected because a later exchange
-    /// failed would lose those messages permanently.
-    deposits: Vec<Deposit>,
-    /// Why retrieval stopped early, if it did.
-    error: Option<ClientError>,
+    /// A contact confirmed the session this side sends on (D-038): whoever
+    /// accepted our handshake has it, so the person who scanned a code can be
+    /// told they are connected — not merely that their half was sent.
+    Confirmed {
+        /// Who.
+        contact_fingerprint: [u8; 32],
+    },
 }
 
 /// A fresh id for an outgoing message.
@@ -605,6 +722,52 @@ pub struct Engine {
     /// author's and the admin's forwarded one — is shown once. After a
     /// restart the stored history answers the same question.
     seen_posts: BTreeSet<[u8; 16]>,
+    /// Records collected recently, by digest, so one delivered twice — its
+    /// acknowledgement was lost on the way to the relay (D-037), or its
+    /// sender retried a deposit whose answer was lost — is acknowledged
+    /// again but not processed again.
+    seen_records: SeenRecords,
+    /// Whether the relay on this connection keeps a record until it is
+    /// acknowledged (D-037). `None` until its first answer says; `Some(false)`
+    /// for a relay from before that, which this engine still collects from,
+    /// the old way. Found out again on every new connection.
+    relay_collects: Option<bool>,
+    /// Whether the last [`Engine::collect_queue`] emptied its queue.
+    collect_drained: bool,
+}
+
+/// The digests of the most recent records collected, oldest first.
+#[derive(Default)]
+struct SeenRecords {
+    order: std::collections::VecDeque<[u8; 32]>,
+    set: BTreeSet<[u8; 32]>,
+}
+
+impl SeenRecords {
+    /// Enough for every record of several conversations' worth of catching
+    /// up; a duplicate only ever follows its original within one or two
+    /// collections.
+    const CAPACITY: usize = 4096;
+
+    fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.set.contains(digest)
+    }
+
+    fn insert(&mut self, digest: [u8; 32]) {
+        if self.set.insert(digest) {
+            self.order.push_back(digest);
+            if self.order.len() > Self::CAPACITY {
+                if let Some(old) = self.order.pop_front() {
+                    self.set.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
 }
 
 impl Engine {
@@ -641,6 +804,9 @@ impl Engine {
             call_events: Vec::new(),
             groups: BTreeMap::new(),
             seen_posts: BTreeSet::new(),
+            seen_records: SeenRecords::default(),
+            relay_collects: None,
+            collect_drained: false,
         })
     }
 
@@ -739,14 +905,15 @@ impl Engine {
         }
 
         let mut session_ids = BTreeMap::new();
-        let mut ratchets_by_fp: BTreeMap<[u8; 32], Ratchet> = BTreeMap::new();
+        let mut ratchets_by_fp: BTreeMap<[u8; 32], (Ratchet, Option<StoredStandby>)> =
+            BTreeMap::new();
         for r in store
             .list(Kind::Session)
             .map_err(|_| ClientError::Storage)?
         {
-            let (fp, ratchet) = decode_session_record(&r.payload)?;
+            let (fp, ratchet, standby) = decode_session_record(&r.payload)?;
             session_ids.insert(fp, r.id);
-            ratchets_by_fp.insert(fp, ratchet);
+            ratchets_by_fp.insert(fp, (ratchet, standby));
         }
 
         let mut queue_ids = BTreeMap::new();
@@ -760,7 +927,7 @@ impl Engine {
         let mut sessions = BTreeMap::new();
         let fingerprints: Vec<[u8; 32]> = contacts_by_fp.keys().copied().collect();
         for fp in fingerprints {
-            let (Some(contact), Some(ratchet), Some((send_queue, recv_queue))) = (
+            let (Some(contact), Some((ratchet, standby)), Some((send_queue, recv_queue))) = (
                 contacts_by_fp.remove(&fp),
                 ratchets_by_fp.remove(&fp),
                 queues_by_fp.remove(&fp),
@@ -768,6 +935,18 @@ impl Engine {
                 continue;
             };
             let peer = contact.identity.clone();
+            let standby = standby.map(|s| Standby {
+                established: Established {
+                    ratchet: s.ratchet,
+                    peer: peer.clone(),
+                    send_queue: s.send_queue,
+                    recv_queue: s.recv_queue,
+                },
+                reassembler: Reassembler::new(64),
+                keep_until: s.keep_until,
+                retire_at: s.retire_at,
+                nudged: false,
+            });
             sessions.insert(
                 fp,
                 Session {
@@ -779,6 +958,7 @@ impl Engine {
                         recv_queue,
                     },
                     reassembler: Reassembler::new(64),
+                    standby,
                 },
             );
         }
@@ -873,6 +1053,7 @@ impl Engine {
         self.call_events.clear();
         self.groups.clear();
         self.seen_posts.clear();
+        self.seen_records.clear();
         // The identity's secret keys are what would let this process go on
         // acting as the user. Replacing them drops the real ones, which wipe
         // themselves; the stand-in is derived from fixed zero seeds and belongs
@@ -904,7 +1085,11 @@ impl Engine {
             return Ok(());
         };
         let contact_payload = session.contact.encode();
-        let session_payload = encode_session_record(fingerprint, &session.established.ratchet);
+        let session_payload = encode_session_record(
+            fingerprint,
+            &session.established.ratchet,
+            session.standby.as_ref(),
+        );
         let queue_payload = encode_queue_record(
             fingerprint,
             &session.established.send_queue,
@@ -1015,6 +1200,8 @@ impl Engine {
             return Err(ClientError::InsecureTransport);
         }
         self.transport = transport;
+        // Perhaps a different relay, or the same one updated.
+        self.relay_collects = None;
         Ok(())
     }
 
@@ -1213,6 +1400,14 @@ impl Engine {
                     .pending_invites
                     .get_mut(&id)
                     .map(|p| p.reassembler.push(&record)),
+                FragmentSource::Standby(fp) => self
+                    .sessions
+                    .get_mut(&fp)
+                    .and_then(|s| s.standby.as_mut())
+                    .map(|s| s.reassembler.push(&record)),
+                // Nothing is collecting it until its link is opened again;
+                // `refeed_fetch` takes it from the store then.
+                FragmentSource::Fetch(_) => Some(Ok(None)),
             };
             match pushed {
                 Some(Ok(None)) => {
@@ -1235,6 +1430,10 @@ impl Engine {
                         FragmentSource::Invite(id) => {
                             self.receive_invite_payload(&id, &payload, now_ms / 1000);
                         }
+                        FragmentSource::Standby(fp) => {
+                            let _ = self.process_standby_payload(&fp, &payload, now_ms);
+                        }
+                        FragmentSource::Fetch(_) => {}
                     }
                     self.drop_fragments(source, record.message_id);
                 }
@@ -1369,7 +1568,7 @@ impl Engine {
     /// Nothing about the contact list changes until the user confirms.
     pub fn open_invite(&mut self, link: &str, now: u64) -> ClientResult<QueueId> {
         let link = link.trim();
-        if link.starts_with(invite::SHORT_LINK_PREFIX) {
+        if invite::is_short_link(link) {
             let short = ShortInvite::from_link(link).map_err(|_| ClientError::InvalidInvite)?;
             if let Some(relay) = &self.relay {
                 if relay != &short.relay {
@@ -1384,13 +1583,40 @@ impl Engine {
             }
             // Opening the same link twice keeps the first fetch and whatever it
             // has already collected; the relay will not hand those records over
-            // a second time.
-            self.fetches.entry(id).or_insert_with(|| PendingFetch {
-                short: Some(short),
-                reassembler: Reassembler::new(INVITE_REASSEMBLY_SLOTS),
-                give_up_after: now.saturating_add(INVITE_FETCH_TIMEOUT_SECONDS),
-                body: None,
-            });
+            // a second time. A fetch that was cancelled, or lost to a restart,
+            // starts from the fragments it had stored.
+            let opened = match self.fetches.entry(id) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(PendingFetch {
+                        short: Some(short),
+                        reassembler: Reassembler::new(INVITE_REASSEMBLY_SLOTS),
+                        give_up_after: now.saturating_add(INVITE_FETCH_TIMEOUT_SECONDS),
+                        body: None,
+                    });
+                    true
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let fetch = slot.get_mut();
+                    match &fetch.body {
+                        // Opened again while still waiting: wait the full
+                        // time again.
+                        None => {
+                            fetch.give_up_after = now.saturating_add(INVITE_FETCH_TIMEOUT_SECONDS);
+                        }
+                        // Already collected: say so again, for a screen that
+                        // was closed when it first was.
+                        Some(body) => self.contact_events.push(ContactEvent::InviteReady {
+                            fetch_id: id,
+                            inviter_label: body.label.clone(),
+                            inviter_fingerprint: body.bundle.identity.fingerprint(),
+                        }),
+                    }
+                    false
+                }
+            };
+            if opened {
+                self.refeed_fetch(&id, now);
+            }
             self.scheduler.request_retrieval_next_slot();
             Ok(id)
         } else {
@@ -1424,12 +1650,45 @@ impl Engine {
     ///
     /// An empty `local_name` takes the name the invitation's maker put on it.
     /// `first_message` may be empty, to connect without saying anything yet.
+    ///
+    /// Refused with [`ClientError::AlreadyConnected`] when its maker is
+    /// already a contact this side has heard from: connecting again replaces
+    /// a session that works, so the app asks first and then calls
+    /// [`Engine::confirm_invite_again`]. A contact this side has never heard
+    /// from — the last attempt never got an answer — is connected again
+    /// without asking; that is a retry, and what the user meant.
     pub fn confirm_invite(
         &mut self,
         fetch_id: &QueueId,
         local_name: &str,
         first_message: &str,
         now: u64,
+    ) -> ClientResult<[u8; 32]> {
+        self.confirm_fetched(fetch_id, local_name, first_message, now, false)
+    }
+
+    /// [`Engine::confirm_invite`] for someone who is already a contact, after
+    /// the user has said to connect again — because the other person does
+    /// not see them, for instance after reinstalling. The session it replaces
+    /// is kept as a standby until the two ends agree (D-038), so a mistaken
+    /// "connect again" costs nothing.
+    pub fn confirm_invite_again(
+        &mut self,
+        fetch_id: &QueueId,
+        local_name: &str,
+        first_message: &str,
+        now: u64,
+    ) -> ClientResult<[u8; 32]> {
+        self.confirm_fetched(fetch_id, local_name, first_message, now, true)
+    }
+
+    fn confirm_fetched(
+        &mut self,
+        fetch_id: &QueueId,
+        local_name: &str,
+        first_message: &str,
+        now: u64,
+        again: bool,
     ) -> ClientResult<[u8; 32]> {
         let body = self
             .fetches
@@ -1438,25 +1697,34 @@ impl Engine {
             .ok_or(ClientError::NoSuchInvite)?;
         if now > body.expires_at {
             self.fetches.remove(fetch_id);
+            self.drop_all_fragments(FragmentSource::Fetch(*fetch_id));
             return Err(ClientError::InviteExpired);
         }
-        let name = if local_name.trim().is_empty() {
+        let name = if local_name.trim().is_empty()
+            && !self
+                .sessions
+                .contains_key(&body.bundle.identity.fingerprint())
+        {
             body.label.as_str()
         } else {
             local_name
         };
-        let name = truncate_utf8(name, MAX_CONTACT_NAME_LEN);
-        match self.start_conversation(&body.bundle, name, first_message, now) {
+        let name = String::from(truncate_utf8(name, MAX_CONTACT_NAME_LEN));
+        match self.initiate(&body.bundle, &name, first_message, now, again) {
             Ok(fingerprint) => {
                 self.fetches.remove(fetch_id);
+                self.drop_all_fragments(FragmentSource::Fetch(*fetch_id));
+                if let Some(persisted) = &mut self.persisted {
+                    let _ = persisted.store.flush();
+                }
                 Ok(fingerprint)
             }
             Err(e) => {
-                // Nothing left to try with an invitation that is the user's own
-                // or names someone already a contact; a storage or entropy
-                // failure may be worth retrying.
-                if matches!(e, ClientError::AlreadyConnected | ClientError::OwnInvite) {
+                // Nothing left to try with the user's own invitation. One from
+                // a contact stays open, so the app can offer to connect again.
+                if e == ClientError::OwnInvite {
                     self.fetches.remove(fetch_id);
+                    self.drop_all_fragments(FragmentSource::Fetch(*fetch_id));
                 }
                 Err(e)
             }
@@ -1465,6 +1733,10 @@ impl Engine {
 
     /// Stop waiting for an invitation the user opened. Returns whether it was
     /// still open.
+    ///
+    /// What was already collected of it stays stored until it expires, so
+    /// opening the same link again resumes rather than waiting for records
+    /// the relay no longer has.
     pub fn cancel_fetch(&mut self, fetch_id: &QueueId) -> bool {
         self.fetches.remove(fetch_id).is_some()
     }
@@ -1478,12 +1750,11 @@ impl Engine {
             .filter_map(|(id, f)| f.short.as_ref().map(|s| (*id, s.drop_queue())))
             .collect();
         for (id, queue) in waiting {
-            let collected = self.retrieve_queue(&queue);
-            for deposit in &collected.deposits {
-                self.receive_fetch_deposit(&id, &queue, deposit, now);
-            }
-            if collected.error.is_some() {
-                return collected.error;
+            let error = self.collect_queue(&queue, &mut |engine, deposit| {
+                engine.receive_fetch_deposit(&id, &queue, deposit, now);
+            });
+            if error.is_some() {
+                return error;
             }
         }
         None
@@ -1496,6 +1767,23 @@ impl Engine {
         deposit: &Deposit,
         now: u64,
     ) {
+        let Ok(record) = envelope::open(&queue.deposit_key(), deposit) else {
+            return;
+        };
+        if record.kind == RecordKind::Payload {
+            // Every fragment, the last one included: the relay has deleted it,
+            // and until the invitation is used this is the only copy. Someone
+            // who cancels, scans the same code again, or whose phone restarts
+            // picks up from here instead of waiting for records that are
+            // gone.
+            self.stash_fragment(FragmentSource::Fetch(*id), &record, now);
+        }
+        self.feed_fetch(id, &record, now);
+    }
+
+    /// Push one fragment of a parked invitation into its fetch, reporting the
+    /// invitation ready — or unusable — if this completes it.
+    fn feed_fetch(&mut self, id: &QueueId, record: &Record, now: u64) {
         let outcome = {
             let Some(fetch) = self.fetches.get_mut(id) else {
                 return;
@@ -1503,10 +1791,7 @@ impl Engine {
             if fetch.body.is_some() {
                 return;
             }
-            let Ok(record) = envelope::open(&queue.deposit_key(), deposit) else {
-                return;
-            };
-            let Ok(Some(ciphertext)) = fetch.reassembler.push(&record) else {
+            let Ok(Some(ciphertext)) = fetch.reassembler.push(record) else {
                 return;
             };
             let Some(short) = &fetch.short else {
@@ -1528,6 +1813,7 @@ impl Engine {
             }
             Err(e) => {
                 self.fetches.remove(id);
+                self.drop_all_fragments(FragmentSource::Fetch(*id));
                 let reason = if e == void_proto::ProtoError::Expired {
                     InviteFailure::Expired
                 } else {
@@ -1537,6 +1823,30 @@ impl Engine {
                     fetch_id: *id,
                     reason,
                 });
+            }
+        }
+    }
+
+    /// Feed a newly opened fetch whatever an earlier one already collected of
+    /// the same invitation.
+    fn refeed_fetch(&mut self, id: &QueueId, now: u64) {
+        let stored: Vec<u64> = match &self.persisted {
+            Some(p) => p
+                .inbox
+                .iter()
+                .filter(|((source, _), _)| *source == FragmentSource::Fetch(*id))
+                .flat_map(|(_, ids)| ids.iter().copied())
+                .collect(),
+            None => return,
+        };
+        for record_id in stored {
+            let record = self
+                .persisted
+                .as_ref()
+                .and_then(|p| p.store.get(record_id).ok().flatten())
+                .and_then(|r| decode_inbox_record(&r.payload));
+            if let Some((_, record)) = record {
+                self.feed_fetch(id, &record, now);
             }
         }
     }
@@ -1553,10 +1863,15 @@ impl Engine {
         for (id, still_waiting) in expired {
             self.fetches.remove(&id);
             if still_waiting {
+                // What arrived is kept: its maker may come back online, and
+                // scanning the code again then picks up where this left off.
                 self.contact_events.push(ContactEvent::InviteFailed {
                     fetch_id: id,
                     reason: InviteFailure::TimedOut,
                 });
+            } else {
+                // Collected, never confirmed, and now past its expiry.
+                self.drop_all_fragments(FragmentSource::Fetch(id));
             }
         }
     }
@@ -1608,12 +1923,26 @@ impl Engine {
     ///
     /// Verifies the bundle's signature before deriving anything; a bundle that
     /// fails verification produces an error and no session.
+    ///
+    /// Refused with [`ClientError::AlreadyConnected`] if the peer is a contact
+    /// this side has already heard from; see [`Engine::confirm_invite`].
     pub fn start_conversation(
         &mut self,
         bundle: &PrekeyBundle,
         local_name: &str,
         first_message: &str,
         now: u64,
+    ) -> ClientResult<[u8; 32]> {
+        self.initiate(bundle, local_name, first_message, now, false)
+    }
+
+    fn initiate(
+        &mut self,
+        bundle: &PrekeyBundle,
+        local_name: &str,
+        first_message: &str,
+        now: u64,
+        again: bool,
     ) -> ClientResult<[u8; 32]> {
         if !bundle.verify() {
             return Err(ClientError::UnverifiedBundle);
@@ -1624,7 +1953,11 @@ impl Engine {
         }
         // Checked before anything is derived, so a refused rescan changes
         // nothing: not the existing session, not the outbox.
-        if self.sessions.contains_key(&fingerprint) {
+        let heard_from = self
+            .sessions
+            .get(&fingerprint)
+            .map(|s| s.established.ratchet.has_received());
+        if heard_from == Some(true) && !again {
             return Err(ClientError::AlreadyConnected);
         }
 
@@ -1635,16 +1968,8 @@ impl Engine {
         )
         .map_err(|_| ClientError::Protocol)?;
 
-        let contact = Contact::new(bundle.identity.clone(), local_name, now);
-
-        self.sessions.insert(
-            fingerprint,
-            Session {
-                contact,
-                established,
-                reassembler: Reassembler::new(64),
-            },
-        );
+        let contact = self.contact_for_new_session(bundle.identity.clone(), local_name, now);
+        self.install_session(fingerprint, contact, established, now);
         self.persist_session(fingerprint)?;
 
         // The handshake itself goes to the bundle's published introduction
@@ -1667,6 +1992,233 @@ impl Engine {
             false,
         )?;
         Ok(fingerprint)
+    }
+
+    /// Make `established` the session this side sends on with `fingerprint`.
+    ///
+    /// A session already there is not dropped but kept as the standby
+    /// (D-038): the other side may be using it, or may yet, and until the
+    /// two ends settle, what arrives on it must still be read. A standby
+    /// already there — a third session — is the one dropped.
+    fn install_session(
+        &mut self,
+        fingerprint: [u8; 32],
+        contact: Contact,
+        established: Established,
+        now: u64,
+    ) {
+        let previous = self.sessions.remove(&fingerprint);
+        let standby = previous.map(|old| Standby {
+            established: old.established,
+            reassembler: old.reassembler,
+            keep_until: now.saturating_add(STANDBY_KEEP_SECONDS),
+            retire_at: None,
+            nudged: false,
+        });
+        if standby.is_some() {
+            self.move_fragments_to_standby(fingerprint, false);
+        }
+        self.sessions.insert(
+            fingerprint,
+            Session {
+                contact,
+                established,
+                reassembler: Reassembler::new(64),
+                standby,
+            },
+        );
+    }
+
+    /// Re-label the stored fragments of a contact's two sessions after they
+    /// changed places (D-038): the primary's become the standby's, and the
+    /// standby's become the primary's when `swap`, or are dropped when it
+    /// was replaced. Both kinds of record key on the fingerprint behind the
+    /// same one-byte tag, so only the tag changes.
+    fn move_fragments_to_standby(&mut self, fingerprint: [u8; 32], swap: bool) {
+        let Some(persisted) = &mut self.persisted else {
+            return;
+        };
+        let primary = FragmentSource::Session(fingerprint);
+        let standby = FragmentSource::Standby(fingerprint);
+        let keys: Vec<(FragmentSource, u64)> = persisted
+            .inbox
+            .keys()
+            .filter(|(source, _)| *source == primary || *source == standby)
+            .copied()
+            .collect();
+        let mut moved = Vec::new();
+        for (source, message_id) in keys {
+            let ids = persisted
+                .inbox
+                .remove(&(source, message_id))
+                .unwrap_or_default();
+            let target = if source == primary {
+                standby
+            } else if swap {
+                primary
+            } else {
+                for id in ids {
+                    let _ = persisted.store.delete(id);
+                }
+                continue;
+            };
+            for id in &ids {
+                if let Ok(Some(record)) = persisted.store.get(*id) {
+                    let mut payload = record.payload.clone();
+                    if let (Some(tag), Some(_)) =
+                        (payload.first_mut(), decode_inbox_record(&record.payload))
+                    {
+                        *tag = if target == standby { 4 } else { 1 };
+                        let _ = persisted.store.update(*id, &payload);
+                    }
+                    payload.zeroize();
+                }
+            }
+            moved.push(((target, message_id), ids));
+        }
+        for (key, ids) in moved {
+            persisted.inbox.entry(key).or_default().extend(ids);
+        }
+        persisted.inbox_dirty = true;
+    }
+
+    /// Something decrypted on a contact's standby session (D-038): the other
+    /// side has it and is using it. Settle on one of the two the way the
+    /// other side will — the session with the lower id, unless the primary
+    /// has never heard back at all, in which case the standby, which just
+    /// did — and tell the other side which, with a confirmation on it.
+    fn standby_heard(&mut self, fingerprint: &[u8; 32], now: u64) -> ClientResult<()> {
+        let Some(session) = self.sessions.get_mut(fingerprint) else {
+            return Ok(());
+        };
+        let Some(standby) = session.standby.as_mut() else {
+            return Ok(());
+        };
+        let primary_heard = session.established.ratchet.has_received();
+        let standby_lower = session_id(&standby.established) < session_id(&session.established);
+        if !primary_heard || standby_lower {
+            core::mem::swap(&mut session.established, &mut standby.established);
+            core::mem::swap(&mut session.reassembler, &mut standby.reassembler);
+            // The one stepped down from may yet be accepted, if it never was.
+            standby.keep_until = now.saturating_add(STANDBY_KEEP_SECONDS);
+            standby.retire_at = None;
+            standby.nudged = true;
+            self.move_fragments_to_standby(*fingerprint, true);
+            self.persist_session(*fingerprint)?;
+            // What just arrived on it came from the other side, so they have
+            // the session this side now sends on: connected.
+            self.contact_events.push(ContactEvent::Confirmed {
+                contact_fingerprint: *fingerprint,
+            });
+            self.send_confirm(fingerprint)
+        } else if !standby.nudged {
+            standby.nudged = true;
+            self.send_confirm(fingerprint)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A confirmation arrived on the session this side sends on: the other
+    /// side has it and sends on it too. Tell the app; and if that session is
+    /// the one both ends settle on — the lower id, which nobody steps down
+    /// from — the standby has served its purpose (D-038).
+    ///
+    /// It is not dropped yet. The other side queued anything it sent on the
+    /// standby before this confirmation, and its outbox goes out in order, so
+    /// all of that is already on the relay: the standby is collected once
+    /// more, in full, and dropped after that — however long either phone was
+    /// away in between. A standby never heard on is kept to its deadline
+    /// regardless: its handshake may yet be accepted.
+    fn primary_confirmed(&mut self, fingerprint: &[u8; 32], now: u64) -> ClientResult<()> {
+        self.contact_events.push(ContactEvent::Confirmed {
+            contact_fingerprint: *fingerprint,
+        });
+        let Some(session) = self.sessions.get_mut(fingerprint) else {
+            return Ok(());
+        };
+        let primary_id = session_id(&session.established);
+        let Some(standby) = session.standby.as_mut() else {
+            return Ok(());
+        };
+        let settled = primary_id < session_id(&standby.established);
+        if settled && standby.retire_at.is_none() && standby.established.ratchet.has_received() {
+            standby.retire_at = Some(now);
+            self.persist_session(*fingerprint)?;
+        }
+        Ok(())
+    }
+
+    /// The standby was just collected in full. If it was retiring, that was
+    /// the collection it was waiting for: drop it.
+    fn drop_retired_standby(&mut self, fingerprint: &[u8; 32]) {
+        let retiring = self
+            .sessions
+            .get(fingerprint)
+            .and_then(|s| s.standby.as_ref())
+            .is_some_and(|b| b.retire_at.is_some());
+        if retiring {
+            if let Some(session) = self.sessions.get_mut(fingerprint) {
+                session.standby = None;
+            }
+            self.drop_all_fragments(FragmentSource::Standby(*fingerprint));
+            let _ = self.persist_session(*fingerprint);
+        }
+    }
+
+    /// Drop standby sessions that are no longer needed (D-038). Called from
+    /// the tick; cheap when there are none, which is nearly always.
+    fn expire_standbys(&mut self, now: u64) {
+        let done: Vec<[u8; 32]> = self
+            .sessions
+            .iter()
+            .filter_map(|(fp, s)| {
+                let standby = s.standby.as_ref()?;
+                // Never heard on, and too old for its handshake to be
+                // accepted now: the other side never had it.
+                let abandoned =
+                    now >= standby.keep_until && !standby.established.ratchet.has_received();
+                // Heard on once, but no confirmation ever settled it — a
+                // client from before confirmations existed. Long after any
+                // straggler.
+                let stale = now >= standby.keep_until.saturating_add(STANDBY_KEEP_SECONDS)
+                    && s.established.ratchet.has_received();
+                (abandoned || stale).then_some(*fp)
+            })
+            .collect();
+        for fp in done {
+            if let Some(session) = self.sessions.get_mut(&fp) {
+                session.standby = None;
+            }
+            self.drop_all_fragments(FragmentSource::Standby(fp));
+            let _ = self.persist_session(fp);
+        }
+    }
+
+    /// Queue a confirmation on the session this side sends on (D-038). Not
+    /// stored, not shown; one record on the ordinary schedule.
+    fn send_confirm(&mut self, fingerprint: &[u8; 32]) -> ClientResult<()> {
+        let session = self
+            .sessions
+            .get_mut(fingerprint)
+            .ok_or(ClientError::NoSuchContact)?;
+        let payload = session
+            .established
+            .ratchet
+            .encrypt(&Content::Confirm.encode())
+            .map_err(|_| ClientError::Protocol)?
+            .encode();
+        let deposit_key = session.established.send_queue.deposit_key();
+        self.persist_session(*fingerprint)?;
+        let message_id = new_message_id()?;
+        self.enqueue(
+            *fingerprint,
+            &deposit_key,
+            &payload,
+            message_id,
+            None,
+            false,
+        )
     }
 
     /// Accept a handshake delivered to one of our invitations (the responder
@@ -1716,14 +2268,10 @@ impl Engine {
         self.forget_invite(&invite_id);
         let fingerprint = initial.identity.fingerprint();
         let contact = self.contact_for_new_session(initial.identity.clone(), &contact_label, now);
-        self.sessions.insert(
-            fingerprint,
-            Session {
-                contact,
-                established,
-                reassembler: Reassembler::new(64),
-            },
-        );
+        // Someone already a contact started over — or both of us scanned each
+        // other's code at once. The session this replaces is kept as the
+        // standby until the two ends settle (D-038).
+        self.install_session(fingerprint, contact, established, now);
         self.persist_session(fingerprint)?;
 
         // An empty first message is how someone connects without saying
@@ -1731,6 +2279,9 @@ impl Engine {
         if !text.is_empty() {
             self.store_incoming_message(fingerprint, &text, now, None);
         }
+        // Tell them it arrived: until this does, the person who scanned only
+        // knows their half was sent (D-038).
+        self.send_confirm(&fingerprint)?;
         Ok((fingerprint, text))
     }
 
@@ -1741,17 +2292,26 @@ impl Engine {
     /// for a contact adds no frame of its own and no timer to the platform
     /// layer (D-014). Returns the transport error that stopped it, if any.
     fn collect_invites(&mut self, now: u64) -> Option<ClientError> {
-        let ids: Vec<QueueId> = self.pending_invites.keys().copied().collect();
-        for id in ids {
+        // Oldest invitation first. Someone who scanned a second code because
+        // the first attempt looked stuck sent two handshakes, the second
+        // against the newer invitation, and both may land in one collection;
+        // taken in this order, the session that wins here is the one they
+        // made last — the one they are using (D-038).
+        let mut ids: Vec<(u64, QueueId)> = self
+            .pending_invites
+            .iter()
+            .map(|(id, p)| (p.forget_after, *id))
+            .collect();
+        ids.sort_unstable();
+        for (_, id) in ids {
             let Some(queue) = self.pending_invites.get(&id).map(|p| p.intro_queue.clone()) else {
                 continue;
             };
-            let collected = self.retrieve_queue(&queue);
-            for deposit in &collected.deposits {
-                self.receive_invite_deposit(&id, deposit, now);
-            }
-            if collected.error.is_some() {
-                return collected.error;
+            let error = self.collect_queue(&queue, &mut |engine, deposit| {
+                engine.receive_invite_deposit(&id, deposit, now);
+            });
+            if error.is_some() {
+                return error;
             }
         }
         None
@@ -1820,77 +2380,125 @@ impl Engine {
         }
     }
 
-    /// Collect everything waiting in one queue.
+    /// Collect everything waiting in one queue, handing each deposit to
+    /// `take` before telling the relay it arrived (D-037). From a relay that
+    /// predates that, collects the way it always did.
     ///
-    /// The one retrieval loop in the engine: session queues and intro queues
-    /// are collected the same way, so they cannot drift apart.
-    fn retrieve_queue(&mut self, queue: &QueueSecret) -> Collected {
+    /// The one retrieval loop in the engine: session queues, intro queues and
+    /// parked invitations are collected the same way, so they cannot drift
+    /// apart. Each answer carries one record, which the relay keeps until the
+    /// next request acknowledges it; that request goes out only after `take`
+    /// has processed the record and anything it stashed is on disk. So a
+    /// circuit that dies, or a phone that sleeps, between the relay sending a
+    /// record and this side keeping it costs a second delivery, not the
+    /// record. It used to cost the record: a handshake or a parked invitation
+    /// is a dozen records, and losing any one of them lost the contact.
+    ///
+    /// Returns the transport error that stopped collection, if any.
+    fn collect_queue(
+        &mut self,
+        queue: &QueueSecret,
+        take: &mut dyn FnMut(&mut Engine, &Deposit),
+    ) -> Option<ClientError> {
         let queue_id = queue.queue_id();
-        let mut deposits = Vec::new();
+        let mut ack = NO_ACK;
+        let mut probing = false;
         // Bounded, like every loop that talks to the relay: a hostile relay
-        // must not be able to keep us here.
-        for _ in 0..64 {
+        // must not be able to keep us here. One more than a full batch, so the
+        // last record of a full batch is acknowledged.
+        for _ in 0..=64 {
             let reply = match self
                 .transport
                 .exchange(&Frame::new(FrameType::Challenge, queue_id.to_vec()))
             {
                 Ok(reply) => reply,
-                Err(error) => {
-                    return Collected {
-                        deposits,
-                        error: Some(error),
-                    }
-                }
+                Err(error) => return Some(error),
             };
             if reply.kind != FrameType::ChallengeReply || reply.body.len() != 32 {
                 break;
             }
             let mut challenge = [0u8; 32];
             challenge.copy_from_slice(&reply.body);
+            let retrieval_public = queue.retrieval_public();
+            let proof = queue.prove_retrieval(&challenge);
 
-            let request = Retrieve {
-                queue_id,
-                challenge,
-                retrieval_public: queue.retrieval_public(),
-                proof: queue.prove_retrieval(&challenge),
-            };
-            let response = match self
-                .transport
-                .exchange(&Frame::new(FrameType::Retrieve, request.encode()))
-            {
-                Ok(response) => response,
-                Err(error) => {
-                    return Collected {
-                        deposits,
-                        error: Some(error),
+            let acknowledged = self.relay_collects != Some(false);
+            let request = if acknowledged {
+                Frame::new(
+                    FrameType::Collect,
+                    Collect {
+                        queue_id,
+                        challenge,
+                        retrieval_public,
+                        proof,
+                        ack,
                     }
-                }
+                    .encode(),
+                )
+            } else {
+                Frame::new(
+                    FrameType::Retrieve,
+                    Retrieve {
+                        queue_id,
+                        challenge,
+                        retrieval_public,
+                        proof,
+                    }
+                    .encode(),
+                )
+            };
+            let response = match self.transport.exchange(&request) {
+                Ok(response) => response,
+                Err(error) => return Some(error),
             };
             if response.kind != FrameType::Delivery {
+                // A relay from before D-037 refuses a frame it does not know.
+                // Ask it the old way once; if that works, it is such a relay,
+                // and this connection collects the old way from now on.
+                if acknowledged && self.relay_collects.is_none() {
+                    self.relay_collects = Some(false);
+                    probing = true;
+                    continue;
+                }
+                if probing {
+                    // Refused the old way too: it was not the frame it
+                    // objected to. Ask again next time.
+                    self.relay_collects = None;
+                }
                 break;
+            }
+            if acknowledged {
+                self.relay_collects = Some(true);
             }
             let Ok(delivery) = Delivery::decode(&response.body) else {
-                return Collected {
-                    deposits,
-                    error: Some(ClientError::Protocol),
-                };
+                return Some(ClientError::Protocol);
             };
             if delivery.sealed.is_empty() {
+                self.collect_drained = true;
                 break;
             }
-            let remaining = delivery.remaining;
-            deposits.push(Deposit {
-                queue_id,
-                sealed: delivery.sealed,
-            });
-            if remaining == 0 {
+            let digest = record_digest(&delivery.sealed);
+            // Delivered twice — the acknowledgement for it was lost — or
+            // deposited twice: acknowledge it again, process it once.
+            if !self.seen_records.contains(&digest) {
+                take(
+                    self,
+                    &Deposit {
+                        queue_id,
+                        sealed: delivery.sealed,
+                    },
+                );
+                self.seen_records.insert(digest);
+                // On disk before the relay is told it may forget the record.
+                self.flush_inbox();
+            }
+            ack = digest;
+            if !acknowledged && delivery.remaining == 0 {
+                self.collect_drained = true;
                 break;
             }
         }
-        Collected {
-            deposits,
-            error: None,
-        }
+        None
     }
 
     /// Send a message.
@@ -2324,6 +2932,7 @@ impl Engine {
         self.expire_invites(now);
         self.expire_fetches(now);
         self.expire_calls(now);
+        self.expire_standbys(now);
 
         let connected = self.transport.is_connected();
         self.scheduler.set_connected(connected, now_ms);
@@ -2445,20 +3054,38 @@ impl Engine {
         else {
             return (Vec::new(), Some(ClientError::NoSuchContact));
         };
-        let collected = self.retrieve_queue(&queue);
         let mut messages = Vec::new();
-        let mut error = collected.error;
-        for deposit in &collected.deposits {
-            match self.receive_session_deposit(fingerprint, deposit, now_ms) {
+        let mut failed = None;
+        let mut transport_error = self.collect_queue(&queue, &mut |engine, deposit| {
+            match engine.receive_contact_deposit(fingerprint, deposit, now_ms) {
                 Ok(Some(message)) => messages.push(message),
                 Ok(None) => {}
-                // Keep going: the rest of this batch is already off the relay.
-                // A failed write leaves the ratchet ahead of the disk, and the
-                // next successful write catches the disk up.
-                Err(e) => error = error.or(Some(e)),
+                // Keep going: a failed write leaves the ratchet ahead of the
+                // disk, and the next successful write catches the disk up.
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        });
+        // The standby session, if there is one (D-038): whatever the other
+        // side sends on it is theirs to say, whichever session ends up kept.
+        let standby_queue = self
+            .sessions
+            .get(fingerprint)
+            .and_then(|s| s.standby.as_ref())
+            .map(|s| s.established.recv_queue.clone());
+        if let (None, Some(queue)) = (&transport_error, standby_queue) {
+            self.collect_drained = false;
+            transport_error = self.collect_queue(&queue, &mut |engine, deposit| match engine
+                .receive_contact_deposit(fingerprint, deposit, now_ms)
+            {
+                Ok(Some(message)) => messages.push(message),
+                Ok(None) => {}
+                Err(e) => failed = failed.or(Some(e)),
+            });
+            if transport_error.is_none() && self.collect_drained {
+                self.drop_retired_standby(fingerprint);
             }
         }
-        (messages, error)
+        (messages, transport_error.or(failed))
     }
 
     /// Open, reassemble, and decrypt one deposit from a session's queue.
@@ -2502,6 +3129,109 @@ impl Engine {
         }
     }
 
+    /// Hand one deposit from a contact's queues to whichever of their
+    /// sessions it belongs to, by the queue it came from — not by which one
+    /// is the primary at the moment: a confirmation partway through a batch
+    /// can swap the two (D-038), and the rest of that batch still belongs to
+    /// the session whose queue it was collected from.
+    fn receive_contact_deposit(
+        &mut self,
+        fingerprint: &[u8; 32],
+        deposit: &Deposit,
+        now_ms: u64,
+    ) -> ClientResult<Option<ReceivedMessage>> {
+        let on_standby = match self.sessions.get(fingerprint) {
+            None => return Ok(None),
+            Some(s) if s.established.recv_queue.queue_id() == deposit.queue_id => false,
+            Some(s)
+                if s.standby
+                    .as_ref()
+                    .is_some_and(|b| b.established.recv_queue.queue_id() == deposit.queue_id) =>
+            {
+                true
+            }
+            Some(_) => return Ok(None),
+        };
+        if on_standby {
+            self.receive_standby_deposit(fingerprint, deposit, now_ms)
+        } else {
+            self.receive_session_deposit(fingerprint, deposit, now_ms)
+        }
+    }
+
+    /// Open, reassemble, and decrypt one deposit from a contact's standby
+    /// session (D-038). Delivered exactly as one from the primary would be:
+    /// what the other side says is theirs to say, whichever session it came
+    /// on.
+    fn receive_standby_deposit(
+        &mut self,
+        fingerprint: &[u8; 32],
+        deposit: &Deposit,
+        now_ms: u64,
+    ) -> ClientResult<Option<ReceivedMessage>> {
+        let Some(standby) = self
+            .sessions
+            .get_mut(fingerprint)
+            .and_then(|s| s.standby.as_mut())
+        else {
+            return Ok(None);
+        };
+        let Ok(record) = envelope::open(&standby.established.recv_queue.deposit_key(), deposit)
+        else {
+            return Ok(None);
+        };
+        match standby.reassembler.push(&record) {
+            Ok(Some(payload)) => {
+                let result = self.process_standby_payload(fingerprint, &payload, now_ms);
+                self.drop_fragments(FragmentSource::Standby(*fingerprint), record.message_id);
+                result
+            }
+            Ok(None) if record.kind == RecordKind::Payload => {
+                self.stash_fragment(
+                    FragmentSource::Standby(*fingerprint),
+                    &record,
+                    now_ms / 1000,
+                );
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Decrypt one complete payload from a standby session, deliver it, and
+    /// settle which session to keep.
+    fn process_standby_payload(
+        &mut self,
+        fingerprint: &[u8; 32],
+        payload: &[u8],
+        now_ms: u64,
+    ) -> ClientResult<Option<ReceivedMessage>> {
+        let decrypted = {
+            let Some(standby) = self
+                .sessions
+                .get_mut(fingerprint)
+                .and_then(|s| s.standby.as_mut())
+            else {
+                return Ok(None);
+            };
+            let Ok(ratchet_message) = RatchetMessage::decode(payload) else {
+                return Ok(None);
+            };
+            let Ok(plaintext) = standby.established.ratchet.decrypt(&ratchet_message) else {
+                return Ok(None);
+            };
+            Content::decode(&plaintext).ok()
+        };
+        self.persist_session(*fingerprint)?;
+        let delivered = match decrypted {
+            // A confirmation on the standby is what `standby_heard` acts on.
+            Some(Content::Confirm) => None,
+            other => self.deliver_content(fingerprint, other, now_ms)?,
+        };
+        self.standby_heard(fingerprint, now_ms / 1000)?;
+        Ok(delivered)
+    }
+
     /// Decrypt and act on one complete payload from a session's queue.
     fn process_session_payload(
         &mut self,
@@ -2525,6 +3255,21 @@ impl Engine {
         // map) at the moment this authenticated, and only then — persist it,
         // whether or not the plaintext turns out to parse.
         self.persist_session(*fingerprint)?;
+        if decrypted == Some(Content::Confirm) {
+            self.primary_confirmed(fingerprint, now_ms / 1000)?;
+            return Ok(None);
+        }
+        self.deliver_content(fingerprint, decrypted, now_ms)
+    }
+
+    /// Act on decrypted content from a contact: store and return a message,
+    /// fold a call signal into call state, or hand a group message on.
+    fn deliver_content(
+        &mut self,
+        fingerprint: &[u8; 32],
+        decrypted: Option<Content>,
+        now_ms: u64,
+    ) -> ClientResult<Option<ReceivedMessage>> {
         match decrypted {
             Some(Content::Text(text)) => {
                 self.store_incoming_message(*fingerprint, &text, now_ms / 1000, None);
@@ -2563,7 +3308,8 @@ impl Engine {
                 }
                 Ok(None)
             }
-            None => Ok(None),
+            // Handled by the callers, which know which session it came on.
+            Some(Content::Confirm) | None => Ok(None),
         }
     }
 
@@ -2842,6 +3588,58 @@ impl Engine {
     #[must_use]
     pub fn outbox_len(&self) -> usize {
         self.outbox.len()
+    }
+
+    /// How many records still wait to go out to one contact. Right after
+    /// connecting with someone's invitation, that is the handshake leaving —
+    /// about a dozen records, one per emission slot — which the app shows so
+    /// nobody puts their phone away halfway through.
+    #[must_use]
+    pub fn pending_records_for(&self, fingerprint: &[u8; 32]) -> usize {
+        self.outbox
+            .iter()
+            .filter(|i| &i.contact_fingerprint == fingerprint)
+            .count()
+    }
+
+    /// For tests: a short description of the sessions with one contact —
+    /// whether each has heard back, the first bytes of their ids, and when a
+    /// standby goes.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn describe_sessions(&self, fingerprint: &[u8; 32]) -> String {
+        let Some(s) = self.sessions.get(fingerprint) else {
+            return String::from("none");
+        };
+        let id = |e: &Established| {
+            let i = session_id(e);
+            alloc_hex(&i[..3])
+        };
+        let mut out = format!(
+            "primary {} heard={}",
+            id(&s.established),
+            s.established.ratchet.has_received()
+        );
+        if let Some(b) = &s.standby {
+            out.push_str(&format!(
+                " | standby {} heard={} retire={:?}",
+                id(&b.established),
+                b.established.ratchet.has_received(),
+                b.retire_at
+            ));
+        }
+        out
+    }
+
+    /// Whether anything from this contact has arrived on the session this side
+    /// sends on. For someone who connected with a contact's invitation, that
+    /// the contact has accepted the handshake: their confirmation (D-038), or
+    /// any message, decrypted.
+    #[must_use]
+    pub fn has_heard_from(&self, fingerprint: &[u8; 32]) -> bool {
+        self.sessions
+            .get(fingerprint)
+            .is_some_and(|s| s.established.ratchet.has_received())
     }
 
     /// Build a stored-message record for the local database.

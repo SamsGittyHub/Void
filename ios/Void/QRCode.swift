@@ -8,6 +8,12 @@
 //  It used to be the whole signed prekey bundle, about 14,600 characters and
 //  thirteen codes to swipe through; full `void://c/` links still open, they are
 //  just never shown as a code.
+//
+//  Drawn for a camera reading it off a screen (D-039): black on white whatever
+//  the appearance, with the four-module white margin the QR standard asks for
+//  (CoreImage's generator leaves one), every module the same whole number of
+//  pixels, and left alone by Smart Invert, so a phone set to dark everything
+//  still shows a code other phones can read.
 
 import CoreImage.CIFilterBuiltins
 import SwiftUI
@@ -24,6 +30,7 @@ struct QRCodeImage: View {
                 .interpolation(.none)
                 .resizable()
                 .scaledToFit()
+                .accessibilityIgnoresInvertColors(true)
                 .accessibilityLabel("QR code for your invitation")
         } else {
             VStack(spacing: 8) {
@@ -38,18 +45,66 @@ struct QRCodeImage: View {
         }
     }
 
+    /// Pixels per module in the rendered image. A whole number, so every
+    /// module comes out the same size; the view scales the result with
+    /// nearest-neighbour sampling, which keeps the edges hard.
+    static let moduleScale: CGFloat = 12
+
     static func render(_ text: String) -> UIImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
+        // M: a fifteenth of the code can be lost to glare or a fingertip and
+        // it still reads, without making the modules much smaller than L.
         filter.correctionLevel = "M"
         guard let output = filter.outputImage else { return nil }
-        // The raw output is one point per module (often under 100px square);
-        // scale up with nearest-neighbour so edges stay crisp rather than
-        // blurring into an unscannable smear.
-        let scale = 512.0 / output.extent.width
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        // The generator's output is one pixel per module with a one-module
+        // margin. Widen the margin to four, in white.
+        let quiet = output.extent.insetBy(dx: -3, dy: -3)
+        let padded = output.composited(over: CIImage(color: .white).cropped(to: quiet))
+        let scaled = padded.samplingNearest()
+            .transformed(by: CGAffineTransform(scaleX: moduleScale, y: moduleScale))
         let context = CIContext()
         guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
         return UIImage(cgImage: cgImage)
+    }
+}
+
+/// Turns the screen up to full brightness while a code is on it — the way
+/// Wallet does for a boarding pass — and puts it back afterwards, or when
+/// the app leaves the foreground. A dim screen in daylight is the commonest
+/// reason a code on a phone will not scan.
+struct FullBrightness: ViewModifier {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var saved: CGFloat?
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear(perform: brighten)
+            .onDisappear(perform: restore)
+            .onChange(of: scenePhase) { phase in
+                if phase == .active {
+                    brighten()
+                } else {
+                    restore()
+                }
+            }
+    }
+
+    private var screen: UIScreen? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }?.screen
+    }
+
+    private func brighten() {
+        guard saved == nil, let screen else { return }
+        saved = screen.brightness
+        screen.brightness = 1
+    }
+
+    private func restore() {
+        guard let previous = saved else { return }
+        saved = nil
+        screen?.brightness = previous
     }
 }

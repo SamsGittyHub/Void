@@ -33,6 +33,7 @@ const KIND_TEXT: u8 = 1;
 const KIND_CALL: u8 = 2;
 const KIND_ATTACHMENT: u8 = 3;
 const KIND_GROUP: u8 = 4;
+const KIND_CONFIRM: u8 = 5;
 
 /// A decrypted message's contents.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -47,6 +48,12 @@ pub enum Content {
     /// Something for a group: its state, a post, or a member leaving
     /// (`crate::group`, D-035).
     Group(GroupMessage),
+    /// "I have this session, and it is the one I am using" (D-038). Sent by
+    /// whoever accepts a handshake, so the person who scanned learns they
+    /// are connected, and when two sessions with one contact are in play, so
+    /// both ends settle on the same one. Never shown. A client older than
+    /// this kind cannot decode it and drops it, which is all it needs to do.
+    Confirm,
 }
 
 impl Content {
@@ -71,6 +78,7 @@ impl Content {
                 out.push(KIND_GROUP);
                 out.extend_from_slice(&message.encode());
             }
+            Content::Confirm => out.push(KIND_CONFIRM),
         }
         out
     }
@@ -91,6 +99,7 @@ impl Content {
             KIND_CALL => Ok(Content::Call(CallSignal::decode(body)?)),
             KIND_ATTACHMENT => Ok(Content::Attachment(Attachment::decode(body)?)),
             KIND_GROUP => Ok(Content::Group(GroupMessage::decode(body)?)),
+            KIND_CONFIRM if body.is_empty() => Ok(Content::Confirm),
             _ => Err(ProtoError::Malformed),
         }
     }
@@ -111,6 +120,13 @@ mod tests {
     fn text_roundtrips() {
         let c = Content::text("hello, and also 🜃");
         assert_eq!(Content::decode(&c.encode()).unwrap(), c);
+    }
+
+    #[test]
+    fn a_confirmation_is_one_byte_and_carries_nothing() {
+        assert_eq!(Content::Confirm.encode(), [KIND_CONFIRM].to_vec());
+        assert_eq!(Content::decode(&[KIND_CONFIRM]).unwrap(), Content::Confirm);
+        assert!(Content::decode(&[KIND_CONFIRM, 0]).is_err());
     }
 
     #[test]

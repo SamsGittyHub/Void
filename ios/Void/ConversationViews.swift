@@ -91,6 +91,11 @@ struct ConversationListView: View {
                 }
                 .environmentObject(state)
             }
+            .onChange(of: state.chatToOpen) { id in
+                guard let id else { return }
+                path = [id]
+                state.chatToOpen = nil
+            }
             .overlay {
                 if state.conversations.isEmpty {
                     EmptyChats(description: emptyStateDescription) {
