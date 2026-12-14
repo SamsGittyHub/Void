@@ -483,9 +483,11 @@ Record = u8(kind) || u64(message_id) || u16(index) || u16(count)
 **Padding is random, not zero.** Zero padding is compressible and
 distinguishable after any transform that leaks entropy.
 
-The size follows from NFR-PERF-03's 50 MB/month budget at one record per
-`PAD_INTERVAL_MS` = 5,000 ms while connected. A 4 KB record would be four times
-that and would not fit the budget, which is why ratchet steps fragment instead.
+The size followed from NFR-PERF-03's 50 MB/month budget at one record every
+five seconds. D-040 raised the rate to one record per `PAD_INTERVAL_MS` =
+1,000 ms while connected, for speed, which that budget no longer covers. A 4 KB
+record would be four times as much again, which is why ratchet steps still
+fragment.
 
 **Reassembly is bounded and evicts.** A receiver holds at most `max_messages`
 incomplete messages and drops the least recently touched one to make room. It
@@ -857,7 +859,7 @@ asserted against in `the_call_disclosure_says_what_is_true_and_not_what_is_not`.
 ## 13c. Attachments (D-032)
 
 A file does not travel as a message: the messaging lane carries one record per
-`PAD_INTERVAL_MS`, about 200 bytes a second. Its bytes are sealed under a key
+`PAD_INTERVAL_MS`, about a kilobyte a second. Its bytes are sealed under a key
 made for that file and parked on the relay as a *blob*; what travels through
 the ratchet is a pointer to it, content kind 3 (§13a).
 
@@ -981,8 +983,8 @@ expires after the blob TTL instead.
 | `RECORD_BODY_CAPACITY` | 1,009 |
 | `SEALED_RECORD_SIZE` | 1,064 |
 | `FRAME_SIZE` | 2,048 |
-| `PAD_INTERVAL_MS` | 5,000 |
-| `RETRIEVAL_JITTER_MS` | 30,000 |
+| `PAD_INTERVAL_MS` | 1,000 (D-040; was 5,000) |
+| `RETRIEVAL_JITTER_MS` | 5,000 (D-040; was 30,000) |
 | `KEM_RATCHET_INTERVAL` | 4 |
 | `MAX_SKIP` | 1,000 |
 | `MAX_SKIPPED_STORED` | 2,000 |

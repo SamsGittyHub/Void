@@ -395,7 +395,7 @@ private struct NewContactView: View {
                         value: Double(max(0, connection.total - remaining)),
                         total: Double(max(1, connection.total)))
                     Text(
-                        "Sending your reply to \(connection.name) — about \(max(5, remaining * 5)) seconds. "
+                        "Sending your reply to \(connection.name) — about \(max(2, remaining * 2)) seconds. "
                             + "Keep Void open until it's done."
                     )
                     .multilineTextAlignment(.center)
@@ -569,8 +569,9 @@ private struct NewContactView: View {
             if state.isOffline {
                 return "Waiting for the network. The code will work once Void is online."
             }
-            // One record leaves per five-second slot.
-            let seconds = max(5, remaining * 5)
+            // One record leaves per one-second slot; over Tor a slot is
+            // sometimes missed, so allow two.
+            let seconds = max(2, remaining * 2)
             return "Getting it ready — about \(seconds) seconds. Keep Void open until then. "
                 + "They can scan it now and wait; the link can be sent once it's ready."
         }

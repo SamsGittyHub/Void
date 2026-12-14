@@ -70,6 +70,10 @@ final class CallAudio: @unchecked Sendable {
     private var running = false
     private var heardFrom = false
     private var interruptionObserver: NSObjectProtocol?
+    private var engineObservers: [NSObjectProtocol] = []
+    /// Engine restarts happen here, one at a time, never on an audio thread.
+    private let audioQueue = DispatchQueue(label: "app.void.call-audio")
+    private var speaker = false
     private let threads = DispatchGroup()
     private var stats = CallStats()
 
@@ -167,12 +171,36 @@ final class CallAudio: @unchecked Sendable {
         set { lock.withLock { muted = newValue } }
     }
 
+    /// Whether the call plays through the loudspeaker rather than the
+    /// earpiece (or whatever headset is connected). Any thread.
+    var isSpeaker: Bool {
+        get { lock.withLock { speaker } }
+        set {
+            lock.withLock { speaker = newValue }
+            audioQueue.async { [weak self] in self?.applyRoute() }
+        }
+    }
+
+    private func applyRoute() {
+        let session = AVAudioSession.sharedInstance()
+        let wanted = isSpeaker
+        // Only the built-in route is overridden: a headset or a car keeps the
+        // call when the speaker is off.
+        try? session.overrideOutputAudioPort(wanted ? .speaker : .none)
+    }
+
     /// Start capture, playback, and the two network threads. The microphone
     /// permission must already be granted — asking mid-call is the wrong moment.
-    func start() throws {
+    /// `speaker` starts the call on the loudspeaker: a video call, held at arm's
+    /// length, would otherwise play through the earpiece, which sounds like no
+    /// sound at all.
+    func start(speaker: Bool = false) throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+        try session.setCategory(
+            .playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
         try session.setActive(true)
+        lock.withLock { self.speaker = speaker }
+        applyRoute()
 
         // Echo cancellation: without it the other person hears themselves a
         // second later, which on a line with this much delay is unusable.
@@ -181,17 +209,55 @@ final class CallAudio: @unchecked Sendable {
         let echoCancellation = (try? engine.inputNode.setVoiceProcessingEnabled(true)) != nil
         lock.withLock { stats.echoCancellation = echoCancellation }
 
+        engine.attach(player)
+        try wireAndStart()
+
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: session, queue: nil
+        ) { [weak self] note in
+            self?.handleInterruption(note)
+        }
+        // iOS stops the engine whenever the audio hardware is reconfigured — a
+        // route change, Bluetooth coming or going, voice processing settling
+        // in just after the call starts — and says so with this. Left
+        // unanswered, the call stayed connected and went silent both ways.
+        let center = NotificationCenter.default
+        engineObservers.append(
+            center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) {
+                [weak self] _ in
+                self?.audioQueue.async { self?.restart() }
+            })
+        engineObservers.append(
+            center.addObserver(
+                forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.audioQueue.async {
+                    try? AVAudioSession.sharedInstance().setCategory(
+                        .playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    self?.restart()
+                }
+            })
+
+        lock.withLock { running = true }
+        spawn("void-call-send") { [self] in sendLoop() }
+        spawn("void-call-receive") { [self] in receiveLoop() }
+    }
+
+    /// Connect the microphone tap and the player in the formats the hardware
+    /// has now, and start. Run again after every reconfiguration, since the
+    /// microphone's format can change with the route.
+    private func wireAndStart() throws {
         let input = engine.inputNode
+        input.removeTap(onBus: 0)
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
             let converter = AVAudioConverter(from: inputFormat, to: pcmFormat)
         else { throw VoidError.failed }
-        captureConverter = converter
+        lock.withLock { captureConverter = converter }
         input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
             self?.capture(buffer)
         }
-
-        engine.attach(player)
         // Connected in the decoder's own format; the mixer converts to the
         // hardware's. Connecting with `format: nil` left the player expecting
         // one format and receiving another.
@@ -199,16 +265,23 @@ final class CallAudio: @unchecked Sendable {
         engine.prepare()
         try engine.start()
         player.play()
+    }
 
-        interruptionObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification, object: session, queue: nil
-        ) { [weak self] note in
-            self?.handleInterruption(note)
+    /// On `audioQueue`: the engine was stopped under the call. Start it again.
+    private func restart() {
+        guard isRunning else { return }
+        engine.stop()
+        lock.withLock { scheduledFrames = 0 }
+        do {
+            try wireAndStart()
+        } catch {
+            // Try once more shortly: the hardware may still be settling.
+            audioQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.isRunning, !self.engine.isRunning else { return }
+                try? self.wireAndStart()
+            }
         }
-
-        lock.withLock { running = true }
-        spawn("void-call-send") { [self] in sendLoop() }
-        spawn("void-call-receive") { [self] in receiveLoop() }
+        applyRoute()
     }
 
     /// Hang up the audio: close the media connection, let both threads finish,
@@ -225,6 +298,8 @@ final class CallAudio: @unchecked Sendable {
             NotificationCenter.default.removeObserver(observer)
             interruptionObserver = nil
         }
+        engineObservers.forEach(NotificationCenter.default.removeObserver)
+        engineObservers.removeAll()
         guard wasRunning else { return }
         let group = threads
         DispatchQueue.global(qos: .userInitiated).async { [self] in
@@ -257,7 +332,9 @@ final class CallAudio: @unchecked Sendable {
 
     /// On the tap's thread: convert to 16 kHz mono and queue it for the sender.
     private func capture(_ buffer: AVAudioPCMBuffer) {
-        guard let converter = captureConverter, buffer.frameLength > 0 else { return }
+        guard let converter = lock.withLock({ captureConverter }), buffer.frameLength > 0 else {
+            return
+        }
         let ratio = pcmFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
         guard let out = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: capacity) else {
@@ -476,8 +553,7 @@ final class CallAudio: @unchecked Sendable {
         case .ended:
             guard isRunning else { return }
             try? AVAudioSession.sharedInstance().setActive(true)
-            try? engine.start()
-            player.play()
+            audioQueue.async { [weak self] in self?.restart() }
         @unknown default:
             break
         }

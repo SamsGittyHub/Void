@@ -1787,6 +1787,49 @@ away the moment Connect was tapped.
 
 ---
 
+## D-040 — Faster: one record a second, collection within five, queues asked at once
+
+**Asked:** messaging, files and adding contacts as fast as possible. Nearly all
+the waiting was the pacing D-014 chose: one record every five seconds, and
+collection at a random point up to thirty seconds out. A parked invitation and
+a handshake are about a dozen records each, so adding a contact took minutes.
+
+**Decided by the owner, knowing the costs:**
+
+- `PAD_INTERVAL_MS` is 1,000. Everything leaves five times sooner. The cost is
+  data and battery while the app is open — about 15 MB an hour, both
+  directions counted, against about 3 before — and NFR-PERF-03's 50 MB/month
+  no longer holds; the budget test now pins the new figure. It is still one
+  constant for everyone, so it identifies no one; during the changeover an
+  older app at five seconds is distinguishable from a newer one, and the two
+  still talk.
+- `RETRIEVAL_JITTER_MS` is 5,000. Messages arrive in seconds. The cost is the
+  one D-014 named: a relay comparing deposit times with collection times
+  matches them within five seconds, not thirty. It still sees only that, not
+  content or identities, and every frame is still on the grid.
+
+**Free, and done regardless:** collection asked each queue in turn — a
+challenge and an answer per queue, two Tor round trips each — while the send
+slots waited, so the more contacts someone had, the slower everything was.
+Now every queue is asked in one batch per round (`Transport::exchange_batch`;
+the relay answers frames in order on one stream), so a collection costs two
+round trips however many queues there are. The relay sees exactly the frames it
+did. And a retrieval never takes two slots in a row while something waits to be
+sent: with the shorter jitter, a circuit slower than a slot found a retrieval
+due at every slot and sent nothing. The relay already tells a real deposit from
+padding, so letting the deposit go first tells it nothing new. The app ticks four times a slot so a slot is not missed by most of a
+second, and wakes the interface only when something changed.
+
+**Measured** on two Simulators over the live Tor network: a code ready in
+13 seconds (was 61–130), the scanning side's invitation in 12–19 (was 69–125),
+confirmed 23–31 seconds after Connect (was 165–187), and a message across in
+2–5 seconds. Files themselves were already sent at the circuit's speed on a
+circuit of their own (D-032); only their one-record pointer is paced, and that
+now goes in about a second. 10,000 randomised contact trials and 1,000 of both
+people scanning each other, at the new pace: none failed.
+
+---
+
 ## Open, and deliberately so
 
 **PRD §13.3 — who runs the relays.** Not resolved. The code supports any

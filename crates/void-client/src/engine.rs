@@ -732,8 +732,38 @@ pub struct Engine {
     /// for a relay from before that, which this engine still collects from,
     /// the old way. Found out again on every new connection.
     relay_collects: Option<bool>,
-    /// Whether the last [`Engine::collect_queue`] emptied its queue.
-    collect_drained: bool,
+}
+
+/// Whose records a queue holds, for [`Engine::collect_everything`].
+#[derive(Clone, Copy)]
+enum Owner {
+    /// A contact's session or standby (D-038); which is told by the queue.
+    Contact([u8; 32]),
+    /// One of our invitations, waiting for a handshake.
+    Invite(QueueId),
+    /// An invitation the user opened, still arriving.
+    Fetch(QueueId),
+}
+
+/// One queue being collected.
+struct CollectJob {
+    queue: QueueSecret,
+    owner: Owner,
+    /// The digest of the record it delivered last, to acknowledge.
+    ack: [u8; 32],
+    /// Asked the old way after a refusal, to find out what the relay knows.
+    probing: bool,
+}
+
+impl CollectJob {
+    fn new(queue: QueueSecret, owner: Owner) -> CollectJob {
+        CollectJob {
+            queue,
+            owner,
+            ack: NO_ACK,
+            probing: false,
+        }
+    }
 }
 
 /// The digests of the most recent records collected, oldest first.
@@ -806,7 +836,6 @@ impl Engine {
             seen_posts: BTreeSet::new(),
             seen_records: SeenRecords::default(),
             relay_collects: None,
-            collect_drained: false,
         })
     }
 
@@ -1741,25 +1770,6 @@ impl Engine {
         self.fetches.remove(fetch_id).is_some()
     }
 
-    /// Collect every opened short invitation still waiting for its body.
-    fn collect_fetches(&mut self, now: u64) -> Option<ClientError> {
-        let waiting: Vec<(QueueId, QueueSecret)> = self
-            .fetches
-            .iter()
-            .filter(|(_, f)| f.body.is_none())
-            .filter_map(|(id, f)| f.short.as_ref().map(|s| (*id, s.drop_queue())))
-            .collect();
-        for (id, queue) in waiting {
-            let error = self.collect_queue(&queue, &mut |engine, deposit| {
-                engine.receive_fetch_deposit(&id, &queue, deposit, now);
-            });
-            if error.is_some() {
-                return error;
-            }
-        }
-        None
-    }
-
     fn receive_fetch_deposit(
         &mut self,
         id: &QueueId,
@@ -2285,38 +2295,6 @@ impl Engine {
         Ok((fingerprint, text))
     }
 
-    /// Poll every outstanding invitation's intro queue once, accepting any
-    /// handshake that completes and verifies.
-    ///
-    /// Runs inside the retrieval slot, after the session queues, so waiting
-    /// for a contact adds no frame of its own and no timer to the platform
-    /// layer (D-014). Returns the transport error that stopped it, if any.
-    fn collect_invites(&mut self, now: u64) -> Option<ClientError> {
-        // Oldest invitation first. Someone who scanned a second code because
-        // the first attempt looked stuck sent two handshakes, the second
-        // against the newer invitation, and both may land in one collection;
-        // taken in this order, the session that wins here is the one they
-        // made last — the one they are using (D-038).
-        let mut ids: Vec<(u64, QueueId)> = self
-            .pending_invites
-            .iter()
-            .map(|(id, p)| (p.forget_after, *id))
-            .collect();
-        ids.sort_unstable();
-        for (_, id) in ids {
-            let Some(queue) = self.pending_invites.get(&id).map(|p| p.intro_queue.clone()) else {
-                continue;
-            };
-            let error = self.collect_queue(&queue, &mut |engine, deposit| {
-                engine.receive_invite_deposit(&id, deposit, now);
-            });
-            if error.is_some() {
-                return error;
-            }
-        }
-        None
-    }
-
     /// Feed one intro-queue deposit into its invitation, accepting the
     /// handshake if this completes one.
     fn receive_invite_deposit(&mut self, id: &QueueId, deposit: &Deposit, now: u64) {
@@ -2380,125 +2358,196 @@ impl Engine {
         }
     }
 
-    /// Collect everything waiting in one queue, handing each deposit to
-    /// `take` before telling the relay it arrived (D-037). From a relay that
-    /// predates that, collects the way it always did.
+    /// Collect every queue this engine reads — each contact's session and
+    /// standby, every invitation waiting for an answer (oldest first), and
+    /// every opened invitation still arriving — handing each record to its
+    /// owner before telling the relay it arrived (D-037).
     ///
-    /// The one retrieval loop in the engine: session queues, intro queues and
-    /// parked invitations are collected the same way, so they cannot drift
-    /// apart. Each answer carries one record, which the relay keeps until the
-    /// next request acknowledges it; that request goes out only after `take`
-    /// has processed the record and anything it stashed is on disk. So a
-    /// circuit that dies, or a phone that sleeps, between the relay sending a
-    /// record and this side keeping it costs a second delivery, not the
-    /// record. It used to cost the record: a handshake or a parked invitation
-    /// is a dozen records, and losing any one of them lost the contact.
+    /// All queues are asked at once (D-040): each round sends one challenge
+    /// per queue still being collected, in one batch, then one `Collect` per
+    /// queue, in another, and processes the answers in order. Asking them one
+    /// at a time took two round trips per queue — over Tor, most of a second
+    /// each — and held up the send slots behind it, so the more contacts
+    /// someone had, the slower everything they sent and received. The relay
+    /// sees exactly the frames it saw before.
     ///
-    /// Returns the transport error that stopped collection, if any.
-    fn collect_queue(
-        &mut self,
-        queue: &QueueSecret,
-        take: &mut dyn FnMut(&mut Engine, &Deposit),
-    ) -> Option<ClientError> {
-        let queue_id = queue.queue_id();
-        let mut ack = NO_ACK;
-        let mut probing = false;
+    /// Returns what arrived, and the transport error that stopped collection,
+    /// if any — alongside what arrived, never instead of it.
+    fn collect_everything(&mut self, now_ms: u64) -> (Vec<ReceivedMessage>, Option<ClientError>) {
+        let now = now_ms / 1000;
+        let mut jobs: Vec<CollectJob> = Vec::new();
+        for (fp, session) in &self.sessions {
+            jobs.push(CollectJob::new(
+                session.established.recv_queue.clone(),
+                Owner::Contact(*fp),
+            ));
+            if let Some(standby) = &session.standby {
+                jobs.push(CollectJob::new(
+                    standby.established.recv_queue.clone(),
+                    Owner::Contact(*fp),
+                ));
+            }
+        }
+        // Oldest invitation first. Someone who scanned a second code because
+        // the first attempt looked stuck sent two handshakes, the second
+        // against the newer invitation; taken in this order, the session that
+        // wins here is the one they made last (D-038).
+        let mut invites: Vec<(u64, QueueId, QueueSecret)> = self
+            .pending_invites
+            .iter()
+            .map(|(id, p)| (p.forget_after, *id, p.intro_queue.clone()))
+            .collect();
+        invites.sort_unstable_by_key(|(forget_after, id, _)| (*forget_after, *id));
+        for (_, id, queue) in invites {
+            jobs.push(CollectJob::new(queue, Owner::Invite(id)));
+        }
+        for (id, fetch) in &self.fetches {
+            if let (None, Some(short)) = (&fetch.body, &fetch.short) {
+                jobs.push(CollectJob::new(short.drop_queue(), Owner::Fetch(*id)));
+            }
+        }
+
+        let mut messages = Vec::new();
         // Bounded, like every loop that talks to the relay: a hostile relay
         // must not be able to keep us here. One more than a full batch, so the
         // last record of a full batch is acknowledged.
         for _ in 0..=64 {
-            let reply = match self
-                .transport
-                .exchange(&Frame::new(FrameType::Challenge, queue_id.to_vec()))
-            {
-                Ok(reply) => reply,
-                Err(error) => return Some(error),
-            };
-            if reply.kind != FrameType::ChallengeReply || reply.body.len() != 32 {
+            if jobs.is_empty() {
                 break;
             }
-            let mut challenge = [0u8; 32];
-            challenge.copy_from_slice(&reply.body);
-            let retrieval_public = queue.retrieval_public();
-            let proof = queue.prove_retrieval(&challenge);
-
-            let acknowledged = self.relay_collects != Some(false);
-            let request = if acknowledged {
-                Frame::new(
-                    FrameType::Collect,
-                    Collect {
-                        queue_id,
-                        challenge,
-                        retrieval_public,
-                        proof,
-                        ack,
-                    }
-                    .encode(),
-                )
-            } else {
-                Frame::new(
-                    FrameType::Retrieve,
-                    Retrieve {
-                        queue_id,
-                        challenge,
-                        retrieval_public,
-                        proof,
-                    }
-                    .encode(),
-                )
+            let challenges: Vec<Frame> = jobs
+                .iter()
+                .map(|j| Frame::new(FrameType::Challenge, j.queue.queue_id().to_vec()))
+                .collect();
+            let replies = match self.transport.exchange_batch(&challenges) {
+                Ok(replies) => replies,
+                Err(error) => return (messages, Some(error)),
             };
-            let response = match self.transport.exchange(&request) {
-                Ok(response) => response,
-                Err(error) => return Some(error),
-            };
-            if response.kind != FrameType::Delivery {
-                // A relay from before D-037 refuses a frame it does not know.
-                // Ask it the old way once; if that works, it is such a relay,
-                // and this connection collects the old way from now on.
-                if acknowledged && self.relay_collects.is_none() {
-                    self.relay_collects = Some(false);
-                    probing = true;
+            let mut asked = Vec::with_capacity(jobs.len());
+            let mut requests = Vec::with_capacity(jobs.len());
+            for (job, reply) in jobs.drain(..).zip(replies) {
+                if reply.kind != FrameType::ChallengeReply || reply.body.len() != 32 {
                     continue;
                 }
-                if probing {
-                    // Refused the old way too: it was not the frame it
-                    // objected to. Ask again next time.
-                    self.relay_collects = None;
-                }
-                break;
+                let mut challenge = [0u8; 32];
+                challenge.copy_from_slice(&reply.body);
+                let queue_id = job.queue.queue_id();
+                let retrieval_public = job.queue.retrieval_public();
+                let proof = job.queue.prove_retrieval(&challenge);
+                let acknowledged = self.relay_collects != Some(false);
+                requests.push(if acknowledged {
+                    Frame::new(
+                        FrameType::Collect,
+                        Collect {
+                            queue_id,
+                            challenge,
+                            retrieval_public,
+                            proof,
+                            ack: job.ack,
+                        }
+                        .encode(),
+                    )
+                } else {
+                    Frame::new(
+                        FrameType::Retrieve,
+                        Retrieve {
+                            queue_id,
+                            challenge,
+                            retrieval_public,
+                            proof,
+                        }
+                        .encode(),
+                    )
+                });
+                asked.push((job, acknowledged));
             }
-            if acknowledged {
-                self.relay_collects = Some(true);
-            }
-            let Ok(delivery) = Delivery::decode(&response.body) else {
-                return Some(ClientError::Protocol);
+            let responses = match self.transport.exchange_batch(&requests) {
+                Ok(responses) => responses,
+                Err(error) => return (messages, Some(error)),
             };
-            if delivery.sealed.is_empty() {
-                self.collect_drained = true;
-                break;
-            }
-            let digest = record_digest(&delivery.sealed);
-            // Delivered twice — the acknowledgement for it was lost — or
-            // deposited twice: acknowledge it again, process it once.
-            if !self.seen_records.contains(&digest) {
-                take(
-                    self,
-                    &Deposit {
-                        queue_id,
+            for ((mut job, acknowledged), response) in asked.into_iter().zip(responses) {
+                if response.kind != FrameType::Delivery {
+                    // A relay from before D-037 refuses a frame it does not
+                    // know. Ask it the old way; if that works, it is such a
+                    // relay, and this connection collects the old way.
+                    if acknowledged && self.relay_collects != Some(true) {
+                        self.relay_collects = Some(false);
+                        job.probing = true;
+                        jobs.push(job);
+                    } else if job.probing && !acknowledged {
+                        // Refused the old way too: it was not the frame it
+                        // objected to. Ask again next time.
+                        self.relay_collects = None;
+                    }
+                    continue;
+                }
+                if acknowledged {
+                    self.relay_collects = Some(true);
+                }
+                let Ok(delivery) = Delivery::decode(&response.body) else {
+                    return (messages, Some(ClientError::Protocol));
+                };
+                if delivery.sealed.is_empty() {
+                    self.collection_drained(&job, now);
+                    continue;
+                }
+                let digest = record_digest(&delivery.sealed);
+                // Delivered twice — the acknowledgement for it was lost — or
+                // deposited twice: acknowledge it again, process it once.
+                if !self.seen_records.contains(&digest) {
+                    let deposit = Deposit {
+                        queue_id: job.queue.queue_id(),
                         sealed: delivery.sealed,
-                    },
-                );
-                self.seen_records.insert(digest);
-                // On disk before the relay is told it may forget the record.
-                self.flush_inbox();
-            }
-            ack = digest;
-            if !acknowledged && delivery.remaining == 0 {
-                self.collect_drained = true;
-                break;
+                    };
+                    match job.owner {
+                        Owner::Contact(fp) => {
+                            if let Ok(Some(message)) =
+                                self.receive_contact_deposit(&fp, &deposit, now_ms)
+                            {
+                                messages.push(message);
+                            }
+                        }
+                        Owner::Invite(id) => self.receive_invite_deposit(&id, &deposit, now),
+                        Owner::Fetch(id) => {
+                            let queue = job.queue.clone();
+                            self.receive_fetch_deposit(&id, &queue, &deposit, now);
+                        }
+                    }
+                    self.seen_records.insert(digest);
+                    // On disk before the relay is told it may forget it.
+                    self.flush_inbox();
+                }
+                job.ack = digest;
+                if !acknowledged && delivery.remaining == 0 {
+                    self.collection_drained(&job, now);
+                    continue;
+                }
+                jobs.push(job);
             }
         }
-        None
+        (messages, None)
+    }
+
+    /// A queue was collected to the end. A retiring standby waited for
+    /// exactly that (D-038) — its own queue, read to the end in a collection
+    /// later than the one that decided to retire it. Which session is the
+    /// standby can change partway through a collection, so it is matched by
+    /// queue, never by the role the queue had when the collection began.
+    fn collection_drained(&mut self, job: &CollectJob, now: u64) {
+        let Owner::Contact(fp) = job.owner else {
+            return;
+        };
+        let due = self
+            .sessions
+            .get(&fp)
+            .and_then(|s| s.standby.as_ref())
+            .is_some_and(|b| {
+                b.established.recv_queue.queue_id() == job.queue.queue_id()
+                    && b.retire_at.is_some_and(|decided| now > decided)
+            });
+        if due {
+            self.drop_retired_standby(&fp);
+        }
     }
 
     /// Send a message.
@@ -2996,13 +3045,7 @@ impl Engine {
                 }
             }
             Action::Retrieve => {
-                let (received, mut error) = self.collect_all(now_ms);
-                if error.is_none() {
-                    error = self.collect_invites(now);
-                }
-                if error.is_none() {
-                    error = self.collect_fetches(now);
-                }
+                let (received, error) = self.collect_everything(now_ms);
                 self.flush_inbox();
                 // Piggybacks on the retrieval cadence rather than running
                 // every tick: retrieval is already jittered to roughly
@@ -3018,74 +3061,6 @@ impl Engine {
                 Ok(TickOutcome::Retrieved(received))
             }
         }
-    }
-
-    /// Poll every session's receive queue once.
-    ///
-    /// Returns what arrived and, if the transport failed partway, that error
-    /// too — alongside the messages, never instead of them. The relay deleted
-    /// those records as it handed them over and the ratchet has stepped past
-    /// them, so a collection that dropped them on a later error lost them for
-    /// good.
-    fn collect_all(&mut self, now_ms: u64) -> (Vec<ReceivedMessage>, Option<ClientError>) {
-        let fingerprints: Vec<[u8; 32]> = self.sessions.keys().copied().collect();
-        let mut out = Vec::new();
-        for fp in fingerprints {
-            let (mut messages, error) = self.collect_one(&fp, now_ms);
-            out.append(&mut messages);
-            // A single queue failing must not stop the others — unless what
-            // failed is the transport, which every other queue shares.
-            if error == Some(ClientError::TorUnavailable) {
-                return (out, error);
-            }
-        }
-        (out, None)
-    }
-
-    fn collect_one(
-        &mut self,
-        fingerprint: &[u8; 32],
-        now_ms: u64,
-    ) -> (Vec<ReceivedMessage>, Option<ClientError>) {
-        let Some(queue) = self
-            .sessions
-            .get(fingerprint)
-            .map(|s| s.established.recv_queue.clone())
-        else {
-            return (Vec::new(), Some(ClientError::NoSuchContact));
-        };
-        let mut messages = Vec::new();
-        let mut failed = None;
-        let mut transport_error = self.collect_queue(&queue, &mut |engine, deposit| {
-            match engine.receive_contact_deposit(fingerprint, deposit, now_ms) {
-                Ok(Some(message)) => messages.push(message),
-                Ok(None) => {}
-                // Keep going: a failed write leaves the ratchet ahead of the
-                // disk, and the next successful write catches the disk up.
-                Err(e) => failed = failed.or(Some(e)),
-            }
-        });
-        // The standby session, if there is one (D-038): whatever the other
-        // side sends on it is theirs to say, whichever session ends up kept.
-        let standby_queue = self
-            .sessions
-            .get(fingerprint)
-            .and_then(|s| s.standby.as_ref())
-            .map(|s| s.established.recv_queue.clone());
-        if let (None, Some(queue)) = (&transport_error, standby_queue) {
-            self.collect_drained = false;
-            transport_error = self.collect_queue(&queue, &mut |engine, deposit| match engine
-                .receive_contact_deposit(fingerprint, deposit, now_ms)
-            {
-                Ok(Some(message)) => messages.push(message),
-                Ok(None) => {}
-                Err(e) => failed = failed.or(Some(e)),
-            });
-            if transport_error.is_none() && self.collect_drained {
-                self.drop_retired_standby(fingerprint);
-            }
-        }
-        (messages, transport_error.or(failed))
     }
 
     /// Open, reassemble, and decrypt one deposit from a session's queue.

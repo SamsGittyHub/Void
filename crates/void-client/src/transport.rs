@@ -72,6 +72,17 @@ pub trait Transport: Send {
     /// Send one frame and wait for the response frame.
     fn exchange(&mut self, request: &Frame) -> ClientResult<Frame>;
 
+    /// Send several frames and then read their responses, in order.
+    ///
+    /// On a stream that is one round trip for all of them instead of one
+    /// each — over Tor, where a round trip is most of a second, the
+    /// difference between checking every queue in a second and in a minute.
+    /// The relay answers frames in the order they arrive, so nothing about
+    /// what it sees changes. The default sends them one at a time.
+    fn exchange_batch(&mut self, requests: &[Frame]) -> ClientResult<Vec<Frame>> {
+        requests.iter().map(|r| self.exchange(r)).collect()
+    }
+
     /// Is the transport currently connected?
     fn is_connected(&self) -> bool;
 
@@ -148,6 +159,15 @@ impl Transport for TorTransport {
         result
     }
 
+    fn exchange_batch(&mut self, requests: &[Frame]) -> ClientResult<Vec<Frame>> {
+        let stream = self.stream.as_mut().ok_or(ClientError::TorUnavailable)?;
+        let result = batch_on_stream(stream, requests);
+        if result.is_err() {
+            self.stream = None;
+        }
+        result
+    }
+
     fn is_connected(&self) -> bool {
         self.stream.is_some()
     }
@@ -193,6 +213,11 @@ impl Transport for TcpTransport {
         exchange_on_stream(stream, request)
     }
 
+    fn exchange_batch(&mut self, requests: &[Frame]) -> ClientResult<Vec<Frame>> {
+        let stream = self.stream.as_mut().ok_or(ClientError::TorUnavailable)?;
+        batch_on_stream(stream, requests)
+    }
+
     fn is_connected(&self) -> bool {
         self.stream.is_some()
     }
@@ -217,6 +242,36 @@ fn exchange_on_stream<S: Read + Write + ?Sized>(
         .read_exact(&mut buf)
         .map_err(|_| ClientError::TorUnavailable)?;
     Frame::decode(&buf).map_err(|_| ClientError::Protocol)
+}
+
+/// The most frames written before their answers are read. Far below what a
+/// Tor stream's flow-control window holds, so the relay never blocks writing
+/// answers nobody is reading yet.
+const MAX_BATCH: usize = 32;
+
+fn batch_on_stream<S: Read + Write + ?Sized>(
+    stream: &mut S,
+    requests: &[Frame],
+) -> ClientResult<Vec<Frame>> {
+    let mut out = Vec::with_capacity(requests.len());
+    for chunk in requests.chunks(MAX_BATCH) {
+        let mut bytes = Vec::with_capacity(chunk.len() * FRAME_SIZE);
+        for request in chunk {
+            bytes.extend_from_slice(&request.encode().map_err(|_| ClientError::Protocol)?);
+        }
+        stream
+            .write_all(&bytes)
+            .map_err(|_| ClientError::TorUnavailable)?;
+        stream.flush().map_err(|_| ClientError::TorUnavailable)?;
+        let mut buf = vec![0u8; FRAME_SIZE];
+        for _ in chunk {
+            stream
+                .read_exact(&mut buf)
+                .map_err(|_| ClientError::TorUnavailable)?;
+            out.push(Frame::decode(&buf).map_err(|_| ClientError::Protocol)?);
+        }
+    }
+    Ok(out)
 }
 
 /// A transport that is never connected.
@@ -331,6 +386,69 @@ mod tests {
 
     fn relay() -> Arc<Relay> {
         Arc::new(Relay::new(Config::default(), Box::new(NoPush)))
+    }
+
+    /// A stream that answers like a relay, but only once it has read every
+    /// frame written so far: a batch that waited for each answer before
+    /// writing the next would deadlock here.
+    struct LazyRelay {
+        relay: Arc<Relay>,
+        written: Vec<u8>,
+        answers: std::collections::VecDeque<u8>,
+        writes: usize,
+    }
+
+    impl Read for LazyRelay {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.answers.is_empty() {
+                for chunk in self.written.chunks(FRAME_SIZE) {
+                    let request = Frame::decode(chunk).unwrap();
+                    let answer = self.relay.handle(&request, 0).unwrap().encode().unwrap();
+                    self.answers.extend(answer);
+                }
+                self.written.clear();
+            }
+            let n = buf.len().min(self.answers.len());
+            for b in buf.iter_mut().take(n) {
+                *b = self.answers.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for LazyRelay {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_batch_is_written_whole_and_answered_in_order() {
+        let mut stream = LazyRelay {
+            relay: relay(),
+            written: Vec::new(),
+            answers: std::collections::VecDeque::new(),
+            writes: 0,
+        };
+        let queues: Vec<[u8; 16]> = (0..40u8).map(|i| [i; 16]).collect();
+        let requests: Vec<Frame> = queues
+            .iter()
+            .map(|q| Frame::new(FrameType::Challenge, q.to_vec()))
+            .chain([Frame::padding().unwrap()])
+            .collect();
+        let answers = batch_on_stream(&mut stream, &requests).unwrap();
+        assert_eq!(answers.len(), requests.len());
+        assert!(answers[..40]
+            .iter()
+            .all(|a| a.kind == FrameType::ChallengeReply && a.body.len() == 32));
+        assert_eq!(answers[40].kind, FrameType::Padding);
+        // 41 frames in two writes: one per batch of up to MAX_BATCH.
+        assert_eq!(stream.writes, 2);
     }
 
     #[test]

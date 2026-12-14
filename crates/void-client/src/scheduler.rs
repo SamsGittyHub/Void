@@ -58,13 +58,13 @@ pub const RETRIEVAL_MIN_DELAY_MS: u64 = 500;
 
 /// Maximum additional randomised delay before a retrieval, in milliseconds.
 ///
-/// Spans six emission slots at the current [`PAD_INTERVAL_MS`], giving a
-/// retrieval delay uniform over roughly {0, 5, 10, 15, 20, 25, 30} seconds once
-/// quantised. Wide enough that a relay cannot pair a deposit with the
-/// collection that followed it; short enough that a conversation still feels
-/// live to Persona C, whose continued use is what gives Personas A and B an
-/// anonymity set (§5).
-pub const RETRIEVAL_JITTER_MS: u64 = 30_000;
+/// Spans five emission slots at the current [`PAD_INTERVAL_MS`], giving a
+/// retrieval delay uniform over roughly {0, 1, 2, 3, 4, 5} seconds once
+/// quantised. It was thirty seconds; D-040 shortened it so messages arrive in
+/// seconds, knowing what that costs: a relay comparing when a record was
+/// deposited with when a queue was next collected now has a window of five
+/// seconds to match them in, not thirty.
+pub const RETRIEVAL_JITTER_MS: u64 = 5_000;
 
 /// How many emission slots the retrieval jitter can span.
 pub const RETRIEVAL_JITTER_SLOTS: u64 = RETRIEVAL_JITTER_MS / PAD_INTERVAL_MS;
@@ -103,6 +103,13 @@ pub struct Scheduler {
     connected: bool,
     emitted_payload: u64,
     emitted_padding: u64,
+    /// Whether the last slot was a retrieval. With a short jitter, a slow
+    /// circuit can make a retrieval due again by the time the last one
+    /// finished; with work waiting, the next slot goes to the work (D-040).
+    last_was_retrieval: bool,
+    /// A retrieval asked for by [`Scheduler::request_retrieval_next_slot`],
+    /// which takes the next slot whatever the last one was.
+    expedited: bool,
 }
 
 impl Scheduler {
@@ -114,6 +121,8 @@ impl Scheduler {
             connected: false,
             emitted_payload: 0,
             emitted_padding: 0,
+            last_was_retrieval: false,
+            expedited: false,
         })
     }
 
@@ -184,10 +193,18 @@ impl Scheduler {
             self.next_emit_ms = now_ms.saturating_add(PAD_INTERVAL_MS);
         }
 
-        if now_ms >= self.next_retrieve_ms {
+        // Never two retrievals in a row while something waits to go out. The
+        // relay already tells a real deposit from padding by its frame type,
+        // so letting a deposit go first tells it nothing new; without this,
+        // a circuit slower than a slot spent every slot collecting.
+        let yield_to_work = self.last_was_retrieval && outbox_has_work && !self.expedited;
+        if now_ms >= self.next_retrieve_ms && !yield_to_work {
+            self.expedited = false;
             self.next_retrieve_ms = now_ms.saturating_add(Self::draw_jitter()?);
+            self.last_was_retrieval = true;
             return Ok(Action::Retrieve);
         }
+        self.last_was_retrieval = false;
 
         if outbox_has_work {
             self.emitted_payload += 1;
@@ -211,6 +228,7 @@ impl Scheduler {
     /// schedule.
     pub fn request_retrieval_next_slot(&mut self) {
         self.next_retrieve_ms = 0;
+        self.expedited = true;
     }
 
     /// How many payload records have been emitted.
@@ -415,7 +433,10 @@ mod tests {
         // Jump forward ten minutes, as if suspended.
         let resume = 600_000u64;
         let mut emissions = 0;
-        for t in (resume..resume + 6000).step_by(100) {
+        // A little over one slot's worth of time: at most one slot's frame,
+        // plus the one due immediately on resuming.
+        let window = PAD_INTERVAL_MS + PAD_INTERVAL_MS / 5;
+        for t in (resume..resume + window).step_by((PAD_INTERVAL_MS / 50) as usize) {
             if !matches!(s.poll(t, false).unwrap(), Action::Wait(_)) {
                 emissions += 1;
             }
@@ -441,7 +462,9 @@ mod tests {
 
     #[test]
     fn cover_traffic_stays_within_the_monthly_budget() {
-        // NFR-PERF-03: under 50 MB/month. Two hours connected per day.
+        // NFR-PERF-03 asked for under 50 MB/month; D-040 chose one record a
+        // second, for speed, and this budget with it. Two hours connected per
+        // day.
         let mut s = Scheduler::new(0).unwrap();
         s.set_connected(true, 0);
         let two_hours_ms = 2 * 60 * 60 * 1000u64;
@@ -452,9 +475,29 @@ mod tests {
         }
         let monthly = s.padding_bytes() * 30;
         assert!(
-            monthly < 50 * 1024 * 1024,
+            monthly <= 216 * 1024 * 1024,
             "cover traffic would be {} MB/month",
             monthly / 1024 / 1024
+        );
+    }
+
+    #[test]
+    fn waiting_work_is_never_starved_by_retrievals() {
+        // A client whose every slot runs late — each one taken five slots
+        // after the last — would otherwise find a retrieval due at every one.
+        let mut s = Scheduler::new(0).unwrap();
+        s.set_connected(true, 0);
+        let mut sent = 0;
+        let mut t = 0u64;
+        for _ in 0..100 {
+            if s.poll(t, true).unwrap() == Action::SendPayload {
+                sent += 1;
+            }
+            t += 5 * PAD_INTERVAL_MS;
+        }
+        assert!(
+            sent >= 45,
+            "only {sent} of 100 slots carried the waiting work"
         );
     }
 
