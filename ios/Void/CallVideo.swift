@@ -222,6 +222,11 @@ final class CallVideo: NSObject, @unchecked Sendable {
             let input = try? AVCaptureDeviceInput(device: device)
         else { return nil }
         let session = AVCaptureSession()
+        // The call's audio session is CallAudio's. Left at its default, a
+        // capture session reconfigures the app's audio session as it starts —
+        // category, mode, route — which stopped the call's audio engine the
+        // moment the camera came on: a video call connected, with no sound.
+        session.automaticallyConfiguresApplicationAudioSession = false
         session.beginConfiguration()
         if session.canSetSessionPreset(.vga640x480) {
             session.sessionPreset = .vga640x480

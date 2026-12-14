@@ -290,7 +290,12 @@ final class AppState: ObservableObject {
     private func startTicking() {
         let watched = watchedInvites
         let watchedConnection = watchedConnection
-        tickTimer = worker.makeTimer(every: 1) { [weak self] core in
+        let sent = SentRefresh()
+        // Four times a slot (D-040: a slot is a second), so a slot is taken
+        // within a quarter of a second of falling due rather than up to a
+        // whole slot late. The engine decides what each slot carries; ticking
+        // more often never sends more.
+        tickTimer = worker.makeTimer(every: 0.25) { [weak self] core in
             let outcome = core.tick(nowMs: Clock.nowMs)
             let contactEvents = core.takeContactEvents()
             let callEvents = core.takeCallEvents()
@@ -303,11 +308,19 @@ final class AppState: ObservableObject {
                 // A group may have been made, renamed, or changed members.
                 groups = core.groups
             case .deposited, .refused:
-                // A message may just have moved to "Sent".
-                changed.formUnion(core.contacts.map(\.fingerprint))
-                changed.formUnion(core.groups.map(\.id))
+                // A message may just have moved to "Sent". Reloading every
+                // conversation for that is not free, and at a record a second
+                // it can happen every second: once per second and a half at
+                // most, and once more after the last one.
+                sent.pending = true
             default:
                 break
+            }
+            if sent.pending, Date().timeIntervalSince(sent.last) >= 1.5 {
+                sent.pending = false
+                sent.last = Date()
+                changed.formUnion(core.contacts.map(\.fingerprint))
+                changed.formUnion(core.groups.map(\.id))
             }
             var contacts: [VoidCore.ContactSummary]?
             if !contactEvents.isEmpty {
@@ -335,6 +348,13 @@ final class AppState: ObservableObject {
             var readyHeard: [Data: Bool] = [:]
             for case .inviteReady(_, let fingerprint, _) in contactEvents {
                 readyHeard[fingerprint] = core.heardFrom(fingerprint)
+            }
+            // Nothing happened and nothing is being watched: no need to
+            // wake the interface four times a second.
+            if case .waiting = outcome, contactEvents.isEmpty, callEvents.isEmpty, changed.isEmpty,
+                watched.ids.isEmpty, connection == nil
+            {
+                return
             }
             let update = TickUpdate(
                 outcome: outcome,
@@ -364,7 +384,8 @@ final class AppState: ObservableObject {
     }
 
     private func apply(_ update: TickUpdate) {
-        isOffline = update.outcome == .offline
+        let offline = update.outcome == .offline
+        if offline != isOffline { isOffline = offline }
         if isOffline {
             scheduleReconnect()
         } else {
@@ -1509,7 +1530,9 @@ final class AppState: ObservableObject {
             video = pictures
         }
         do {
-            try audio.start()
+            // A video call is held at arm's length: loudspeaker. A voice call
+            // starts at the ear, with a button to change it.
+            try audio.start(speaker: media.isVideo)
         } catch {
             audio.stop()
             endCall(reason: .failed, summary: "The microphone isn't available.")
@@ -1657,6 +1680,22 @@ final class AppState: ObservableObject {
             callAudio?.isMuted = newValue
         }
     }
+
+    /// Whether the call plays through the loudspeaker.
+    var isSpeaker: Bool {
+        get { callAudio?.isSpeaker ?? false }
+        set {
+            objectWillChange.send()
+            callAudio?.isSpeaker = newValue
+        }
+    }
+}
+
+/// When the tick last reloaded conversations after a deposit, and whether one
+/// is owed. Touched only on the core thread.
+private final class SentRefresh: @unchecked Sendable {
+    var pending = false
+    var last = Date.distantPast
 }
 
 /// The ids of invitations whose upload progress the tick should report. Read

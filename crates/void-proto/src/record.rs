@@ -8,11 +8,12 @@
 //! buckets and destroys the anonymity set it was supposed to create. A setting
 //! that varies per user is a per-user identifier.
 //!
-//! The value follows from NFR-PERF-03's 50 MB/month cover-traffic budget. At
-//! one record every [`PAD_INTERVAL_MS`] while connected, a user with the app
-//! open two hours a day emits roughly 43 MB/month. A 4 KB record — large enough
-//! to hold a ratchet step in one piece — would be four times that and blow the
-//! budget, so ratchet steps fragment instead.
+//! The value followed from NFR-PERF-03's 50 MB/month cover-traffic budget, at
+//! one record every five seconds. D-040 raised the rate to one a second, for
+//! speed, which the budget no longer covers: about 211 MB/month of records for
+//! a user with the app open two hours a day. A 4 KB record — large enough to
+//! hold a ratchet step in one piece — would be four times that again, so
+//! ratchet steps still fragment.
 //!
 //! ## Fragmentation
 //!
@@ -48,7 +49,12 @@ pub const RECORD_HEADER_SIZE: usize = 15;
 pub const RECORD_BODY_CAPACITY: usize = RECORD_SIZE - RECORD_HEADER_SIZE;
 
 /// How often a connected client emits a record, real or dummy.
-pub const PAD_INTERVAL_MS: u64 = 5_000;
+///
+/// One a second (D-040): every message, file pointer, invitation and
+/// handshake waits for these slots, and at one every five seconds adding a
+/// contact took minutes. Still a protocol constant, the same for everyone —
+/// a rate that varied per user would identify them.
+pub const PAD_INTERVAL_MS: u64 = 1_000;
 
 /// Maximum fragments per logical message. Bounds the reassembly buffer a
 /// hostile peer can force us to allocate.
@@ -560,12 +566,15 @@ mod tests {
     }
 
     #[test]
-    fn cover_traffic_budget_matches_the_prd() {
-        // NFR-PERF-03: under 50 MB/month. Two hours connected per day.
+    fn cover_traffic_stays_within_the_budget_d040_chose() {
+        // NFR-PERF-03 asked for under 50 MB/month; D-040 traded that for
+        // speed, at one record a second. Two hours connected per day. A
+        // change that raises this further should be a decision too, not a
+        // side effect.
         let records_per_hour = 3_600_000 / PAD_INTERVAL_MS;
         let bytes_per_month = records_per_hour * (RECORD_SIZE as u64) * 2 * 30;
         assert!(
-            bytes_per_month < 50 * 1024 * 1024,
+            bytes_per_month <= 216 * 1024 * 1024,
             "cover traffic would be {} MB/month",
             bytes_per_month / 1024 / 1024
         );

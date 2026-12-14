@@ -178,7 +178,9 @@ struct CallView: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 22) {
+        // A video call has five controls; at full size they overflow a phone.
+        let size: CGFloat = call.video ? 54 : 64
+        return HStack(spacing: call.video ? 12 : 22) {
             if call.phase == .active {
                 // Mute, not push-to-talk: the microphone is open both ways for
                 // the whole call. Muting stops the microphone, not the emission
@@ -186,16 +188,24 @@ struct CallView: View {
                 // shape of a muted call and a talking one are identical.
                 CallControl(
                     systemImage: isMuted ? "mic.slash.fill" : "mic.fill",
-                    label: isMuted ? "Unmute" : "Mute", isOn: isMuted
+                    label: isMuted ? "Unmute" : "Mute", isOn: isMuted, diameter: size
                 ) { isMuted.toggle() }
                 .accessibilityIdentifier("muteButton")
+                CallControl(
+                    systemImage: state.isSpeaker ? "speaker.wave.3.fill" : "speaker.fill",
+                    label: "Speaker", isOn: state.isSpeaker, diameter: size
+                ) { state.isSpeaker.toggle() }
+                .accessibilityIdentifier("speakerButton")
                 if call.video {
                     CallControl(
                         systemImage: state.isCameraOn ? "video.fill" : "video.slash.fill",
-                        label: state.isCameraOn ? "Camera" : "Camera off", isOn: !state.isCameraOn
+                        label: state.isCameraOn ? "Camera" : "Camera off", isOn: !state.isCameraOn,
+                        diameter: size
                     ) { state.toggleCamera() }
                     .accessibilityIdentifier("cameraButton")
-                    CallControl(systemImage: "arrow.triangle.2.circlepath.camera", label: "Flip") {
+                    CallControl(
+                        systemImage: "arrow.triangle.2.circlepath.camera", label: "Flip", diameter: size
+                    ) {
                         state.flipCamera()
                     }
                     .disabled(!state.isCameraOn)
@@ -205,12 +215,12 @@ struct CallView: View {
             CallControl(
                 systemImage: "phone.down.fill",
                 label: call.phase == .active ? "End" : "Cancel",
-                tint: Theme.danger
+                tint: Theme.danger, diameter: size
             ) { onHangUp() }
             .accessibilityIdentifier("endCallButton")
         }
         .padding(.vertical, 22)
-        .padding(.horizontal, 26)
+        .padding(.horizontal, call.video ? 18 : 26)
         .background(
             Capsule(style: .continuous)
                 .fill(.ultraThinMaterial)
