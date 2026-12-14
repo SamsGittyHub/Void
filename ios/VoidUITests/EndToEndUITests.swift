@@ -13,6 +13,13 @@
 //      E2E_DIR     the shared directory
 //      E2E_RELAY   the relay's onion address
 //      E2E_RUN     a name for this run, so each starts from a new identity
+//      E2E_MODE    "qr" (the default): Bea scans Ada's code, in person, both
+//                  phones staying in Void; "link": Ada sends the link from
+//                  another app, Bea pastes it, both leaving Void for a minute
+//
+//  The Simulator has no camera either, so in "qr" mode Ada's run saves a
+//  screenshot of the code on her screen and Bea's scanner reads that picture,
+//  through the same decoder a camera frame goes through (QRScanner.swift).
 //
 //  Without those, both tests skip: CI's `xcodebuild test` has no relay.
 //
@@ -29,6 +36,9 @@ final class EndToEndUITests: XCTestCase {
     private var relay = ""
     private var run = "e2e"
     private var role = ""
+    private var mode = "qr"
+    /// "contact": stop once a message has gone each way.
+    private var stop = ""
 
     override func setUpWithError() throws {
         let environment = ProcessInfo.processInfo.environment
@@ -38,6 +48,8 @@ final class EndToEndUITests: XCTestCase {
         shared = URL(fileURLWithPath: dir)
         self.relay = relay
         run = environment["E2E_RUN"] ?? "e2e"
+        mode = environment["E2E_MODE"] ?? "qr"
+        stop = environment["E2E_STOP"] ?? ""
         continueAfterFailure = false
         addUIInterruptionMonitor(withDescription: "Permission") { alert in
             for label in ["Allow", "OK", "Allow While Using App"] where alert.buttons[label].exists {
@@ -66,6 +78,14 @@ final class EndToEndUITests: XCTestCase {
         XCTAssertTrue(link.hasPrefix("void://i/"), link)
         note("invitation made: \(link.prefix(24))…")
         snapshot(app, "01-ada-invitation")
+        let made = Date()
+        if mode == "qr" {
+            // Shown to Bea straight away, the way people do in person:
+            // before it says Ready.
+            try code.screenshot().pngRepresentation.write(to: shared.appendingPathComponent("qr.png"))
+            post("qr-shown")
+            note("code shown to Bea")
+        }
 
         // The link can be sent only once the invitation is on the relay.
         let status = app.staticTexts["inviteStatus"]
@@ -76,25 +96,30 @@ final class EndToEndUITests: XCTestCase {
         XCTAssertTrue(share.isEnabled, "ready, but the link can't be shared")
         note("invitation ready to share")
 
-        // What a person does next on a phone: leave Void to send the link in
-        // another app, long enough for iOS to suspend it, and come back.
-        XCUIDevice.shared.press(.home)
-        post("link", "Add me on Void: \(link)\n\nIf the link doesn't open, paste this into Void.")
-        sleep(60)
-        app.activate()
-        // The privacy cover fades out as the app becomes active; a tap
-        // before then lands on the cover, not the screen beneath.
-        sleep(2)
-        note("back in Void after a minute away")
+        if mode == "link" {
+            // What a person does next on a phone: leave Void to send the link
+            // in another app, long enough for iOS to suspend it, and come back.
+            XCUIDevice.shared.press(.home)
+            post("link", "Add me on Void: \(link)\n\nIf the link doesn't open, paste this into Void.")
+            sleep(60)
+            app.activate()
+            // The privacy cover fades out as the app becomes active; a tap
+            // before then lands on the cover, not the screen beneath.
+            sleep(2)
+            note("back in Void after a minute away")
+        }
 
         // Bea collects it, confirms, and her handshake arrives. The sheet
         // says so — and if something swiped it away meanwhile, the contact
         // appearing in the list says the same thing.
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Bea'")).firstMatch
+        let joined = app.buttons["openJoinedChat"]
         XCTAssertTrue(
-            waitUntil(timeout: 600) { (status.exists && status.label.contains("joined")) || row.exists },
+            waitUntil(timeout: 600) {
+                joined.exists || (status.exists && status.label.contains("joined. You can")) || row.exists
+            },
             "Bea never joined")
-        note("Bea joined")
+        note("Bea joined, \(Int(Date().timeIntervalSince(made))) s after the code was made")
         snapshot(app, "02-ada-bea-joined")
         if app.buttons["Close"].exists {
             app.buttons["Close"].tap()
@@ -108,6 +133,11 @@ final class EndToEndUITests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 180) { self.footer(app, "Sent").exists }, "never sent")
         note("message sent")
         post("ada-sent")
+        if stop == "contact" {
+            XCTAssertNotNil(wait(for: "bea-got-message", timeout: 600), "Bea never got Ada's message")
+            note("done")
+            return
+        }
 
         // Bea sends a photo; it is fetched and opens.
         XCTAssertNotNil(wait(for: "bea-sent-photo", timeout: 600))
@@ -184,35 +214,61 @@ final class EndToEndUITests: XCTestCase {
         let app = launch(as: "Bea")
         waitConnected(app)
 
-        let link = try XCTUnwrap(wait(for: "link", timeout: 900), "Ada never made an invitation")
-        // Bea, too, was in another app when the link arrived.
-        XCUIDevice.shared.press(.home)
-        sleep(60)
-        app.activate()
-        // The privacy cover fades out as the app becomes active; a tap
-        // before then lands on the cover, not the screen beneath.
-        sleep(2)
-        note("back in Void after a minute away")
-        app.buttons["Add contact"].tap()
-        tapWhenReady(app.buttons["Scan or paste"], timeout: 10)
-        // The whole message, not just the link: Void finds the link in it.
-        type(link.replacingOccurrences(of: "\n", with: " "), into: field(app, "void://…"))
-        app.buttons["openLinkButton"].tap()
-        note("opened the invitation")
+        if mode == "link" {
+            let link = try XCTUnwrap(wait(for: "link", timeout: 900), "Ada never made an invitation")
+            // Bea, too, was in another app when the link arrived.
+            XCUIDevice.shared.press(.home)
+            sleep(60)
+            app.activate()
+            // The privacy cover fades out as the app becomes active; a tap
+            // before then lands on the cover, not the screen beneath.
+            sleep(2)
+            note("back in Void after a minute away")
+            app.buttons["Add contact"].tap()
+            tapWhenReady(app.buttons["Scan or paste"], timeout: 10)
+            // The whole message, not just the link: Void finds the link in it.
+            type(link.replacingOccurrences(of: "\n", with: " "), into: field(app, "void://…"))
+            app.buttons["openLinkButton"].tap()
+            note("opened the invitation")
+        } else {
+            // In person: scan the code on Ada's screen.
+            XCTAssertNotNil(wait(for: "qr-shown", timeout: 900), "Ada never showed a code")
+            app.buttons["Add contact"].tap()
+            tapWhenReady(app.buttons["Scan or paste"], timeout: 10)
+            tapWhenReady(app.buttons["scanCodeButton"], timeout: 10)
+            note("scanning")
+        }
+        let opened = Date()
 
         let connect = app.buttons["confirmInviteButton"]
         XCTAssertTrue(connect.waitForExistence(timeout: 600), "the invitation never arrived")
+        note("invitation arrived, \(Int(Date().timeIntervalSince(opened))) s after scanning")
         snapshot(app, "03-bea-connect")
         type("Hi Ada, it's Bea", into: field(app, "First message (optional)"))
         connect.tap()
-        note("connected")
+        let tapped = Date()
 
-        openConversation(app, "Ada")
+        // The screen stays, showing the reply leave and then Ada confirm.
+        let connecting = app.descendants(matching: .any)["connectingStatus"]
+        XCTAssertTrue(connecting.waitForExistence(timeout: 30), "no progress after Connect")
+        snapshot(app, "03b-bea-connecting")
+        XCTAssertTrue(
+            waitUntil(timeout: 600) { connecting.label.contains("Connected with") },
+            "Ada never confirmed")
+        note("connected, confirmed by Ada \(Int(Date().timeIntervalSince(tapped))) s after Connect")
+        snapshot(app, "03c-bea-connected")
+        tapWhenReady(app.buttons["openConnectedChat"], timeout: 10)
+
         XCTAssertTrue(
             message(app, "Hello Bea, this is Ada over Tor").waitForExistence(timeout: 400),
             "Ada's message never arrived")
         note("Ada's message arrived")
         snapshot(app, "04-bea-conversation")
+        if stop == "contact" {
+            post("bea-got-message")
+            note("done")
+            return
+        }
 
         // A photo, made in the app (the Simulator's library cannot be driven).
         XCTAssertNotNil(wait(for: "ada-sent", timeout: 60))
@@ -284,6 +340,8 @@ final class EndToEndUITests: XCTestCase {
             "-uiTestsSkipOnboarding", "-uiTestsAttachmentFixture",
             "-uiTestsDataSuffix", "\(run)\(name)", "-uiTestsRelay", relay,
         ]
+        // What the scanner reads instead of a camera (QRScanner.swift).
+        app.launchEnvironment["VOID_TEST_SCAN_IMAGE"] = shared.appendingPathComponent("qr.png").path
         app.launch()
         return app
     }

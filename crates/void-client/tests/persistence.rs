@@ -674,7 +674,10 @@ fn a_group_and_its_history_survive_a_restart() {
     assert!(g.active && g.has_member(&bob_fp));
     assert_eq!(g.admin, alice.fingerprint());
     let history = alice.messages(&group).unwrap();
-    assert!(history.iter().any(|m| m.notice), "the notice that it was made");
+    assert!(
+        history.iter().any(|m| m.notice),
+        "the notice that it was made"
+    );
     let post = history
         .iter()
         .find(|m| m.body == "chapter 3 by Friday")

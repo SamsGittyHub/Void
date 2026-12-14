@@ -727,6 +727,19 @@ impl Ratchet {
         Ok(())
     }
 
+    /// Whether anything from the other side has ever decrypted under this
+    /// ratchet.
+    ///
+    /// A responder's is true from the start: the handshake's first message
+    /// decrypts under it. An initiator's turns true with the first reply.
+    /// So a ratchet that has not received is one whose handshake may never
+    /// have arrived — the distinction the engine needs when two sessions with
+    /// one contact are in play (D-038).
+    #[must_use]
+    pub fn has_received(&self) -> bool {
+        self.chain_recv.is_some()
+    }
+
     /// How many skipped message keys are currently retained.
     #[must_use]
     pub fn skipped_count(&self) -> usize {

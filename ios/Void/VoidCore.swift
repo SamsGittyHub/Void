@@ -458,7 +458,48 @@ final class VoidCore: @unchecked Sendable {
         return Data(fingerprint)
     }
 
-    /// Stop waiting for an invitation the user opened.
+    /// `confirmInvite` for someone who is already a contact, once the user has
+    /// said to connect again. The session it replaces is kept until both ends
+    /// agree (D-038), so doing this by mistake costs nothing. An empty
+    /// `localName` keeps the name they already have.
+    func confirmInviteAgain(fetchId: Data, localName: String, firstMessage: String, now: UInt64)
+        throws -> Data
+    {
+        var fingerprint = [UInt8](repeating: 0, count: 32)
+        let status = fetchId.withUnsafeBytes { id in
+            localName.withCString { name in
+                firstMessage.withCString { message in
+                    void_engine_confirm_invite_again(
+                        handle, id.bindMemory(to: UInt8.self).baseAddress, name, message, now,
+                        &fingerprint
+                    )
+                }
+            }
+        }
+        try check(status)
+        return Data(fingerprint)
+    }
+
+    /// How many records still wait to go out to one contact: right after
+    /// connecting with their invitation, the handshake leaving this phone.
+    func pendingRecords(for fingerprint: Data) -> Int {
+        let count = fingerprint.withUnsafeBytes {
+            void_engine_pending_records(handle, $0.bindMemory(to: UInt8.self).baseAddress)
+        }
+        return max(0, Int(count))
+    }
+
+    /// Whether anything from this contact has arrived on the session the user
+    /// sends on — for someone who connected with the contact's invitation,
+    /// that the contact has accepted it.
+    func heardFrom(_ fingerprint: Data) -> Bool {
+        fingerprint.withUnsafeBytes {
+            void_engine_heard_from(handle, $0.bindMemory(to: UInt8.self).baseAddress)
+        } == 1
+    }
+
+    /// Stop waiting for an invitation the user opened. What was collected of
+    /// it is kept, so opening the same link again resumes.
     func cancelFetch(_ id: Data) {
         _ = id.withUnsafeBytes { void_engine_cancel_fetch(handle, $0.bindMemory(to: UInt8.self).baseAddress) }
     }
@@ -487,6 +528,7 @@ final class VoidCore: @unchecked Sendable {
             case 4: events.append(.inviteFailed(fetchId: id, reason: .expired))
             case 5: events.append(.inviteFailed(fetchId: id, reason: .invalid))
             case 6: events.append(.inviteFailed(fetchId: id, reason: .timedOut))
+            case 7: events.append(.confirmed(fingerprint: fingerprint))
             default: return events
             }
         }
@@ -809,6 +851,9 @@ enum ContactEvent: Equatable {
     case inviteReady(fetchId: Data, fingerprint: Data, inviterName: String)
     /// An invitation the user opened could not be used.
     case inviteFailed(fetchId: Data, reason: InviteFailure)
+    /// A contact confirmed the session the user sends on: whoever the user
+    /// connected with has them now (D-038).
+    case confirmed(fingerprint: Data)
 }
 
 /// Why an invitation the user opened could not be used.
@@ -825,8 +870,8 @@ enum InviteFailure: Equatable {
         case .invalid:
             return "This invitation couldn't be read. Ask them to send it again."
         case .timedOut:
-            return "Their invitation never arrived. They may be offline, or someone else already "
-                + "used it. Ask them for a new one."
+            return "Their invitation never arrived. It may have been used by someone else or "
+                + "cancelled. Ask them for a new one."
         }
     }
 }

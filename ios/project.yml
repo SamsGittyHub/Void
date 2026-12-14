@@ -63,9 +63,10 @@ targets:
       # storage (arti-client, not void-store) and links against the
       # system's SQLite rather than vendoring one.
       - sdk: libsqlite3.tbd
-      # DataScannerViewController (QRScanner.swift) is Objective-C-based and
-      # doesn't reliably auto-link from just `import VisionKit`.
-      - sdk: VisionKit.framework
+      # QRScanner.swift reads codes with Vision's barcode detector as well as
+      # AVFoundation's (D-039); linked explicitly rather than trusting
+      # `import Vision` to do it.
+      - sdk: Vision.framework
 
   # A minimal target that only checks the app target still compiles cleanly.
   # `xcodebuild test` needs at least one testable target to be meaningful in

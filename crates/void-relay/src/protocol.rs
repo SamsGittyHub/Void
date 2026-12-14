@@ -87,6 +87,12 @@ pub enum FrameType {
     /// Client → relay: delete a blob. Always acknowledged, whether or not there
     /// was one, so the answer says nothing about what the relay held.
     BlobDelete = 13,
+    /// Client → relay: collect from a queue like `Retrieve`, but delete only
+    /// what the client says it received (D-037). The relay answers with the
+    /// oldest record and keeps it until a later `Collect` acknowledges it, so
+    /// a delivery lost on the way back — a circuit that dies, a phone that
+    /// sleeps mid-answer — is delivered again rather than lost for good.
+    Collect = 14,
 }
 
 impl FrameType {
@@ -109,6 +115,7 @@ impl FrameType {
             11 => FrameType::BlobGet,
             12 => FrameType::BlobChunk,
             13 => FrameType::BlobDelete,
+            14 => FrameType::Collect,
             _ => return Err(RelayError::Malformed),
         })
     }
@@ -260,6 +267,76 @@ impl Retrieve {
     }
 }
 
+/// What a client puts in a [`Collect`] to acknowledge a record: a digest of
+/// the sealed bytes exactly as they were delivered.
+///
+/// A digest rather than a position or a relay-issued tag, so the relay keeps
+/// no per-delivery state and learns nothing it did not already hold: it has
+/// the record, and so could compute this itself.
+#[must_use]
+pub fn record_digest(sealed: &[u8]) -> [u8; 32] {
+    void_crypto::blake3::hash_parts(&[b"void/v1/relay/collect-ack", sealed])
+}
+
+/// The body of a `Collect` frame (D-037): a [`Retrieve`] plus an
+/// acknowledgement.
+///
+/// The relay deletes the record at the head of the queue only if its
+/// [`record_digest`] equals `ack`, then answers with whatever is at the head
+/// next — without deleting it. All zeros acknowledges nothing. An `ack` that
+/// matches nothing is ignored, which is what makes a retry safe: if the
+/// answer to an acknowledgement is lost, the next `Collect` repeats the same
+/// `ack`, finds the record already gone, and simply delivers what follows.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Collect {
+    /// The queue to collect from.
+    pub queue_id: [u8; 16],
+    /// The challenge this proof answers.
+    pub challenge: [u8; 32],
+    /// The Ed25519 public key that must hash to `queue_id`.
+    pub retrieval_public: [u8; 32],
+    /// Signature over the challenge.
+    pub proof: [u8; 64],
+    /// The [`record_digest`] of the record received last from this queue, or
+    /// all zeros.
+    pub ack: [u8; 32],
+}
+
+/// The acknowledgement that acknowledges nothing.
+pub const NO_ACK: [u8; 32] = [0u8; 32];
+
+impl Collect {
+    /// Encode.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(176);
+        w.raw(&self.queue_id)
+            .raw(&self.challenge)
+            .raw(&self.retrieval_public)
+            .raw(&self.proof)
+            .raw(&self.ack);
+        w.finish()
+    }
+
+    /// Decode.
+    pub fn decode(bytes: &[u8]) -> RelayResult<Collect> {
+        let mut r = Reader::new(bytes);
+        let queue_id = r.array::<16>().map_err(|_| RelayError::Malformed)?;
+        let challenge = r.array::<32>().map_err(|_| RelayError::Malformed)?;
+        let retrieval_public = r.array::<32>().map_err(|_| RelayError::Malformed)?;
+        let proof = r.array::<64>().map_err(|_| RelayError::Malformed)?;
+        let ack = r.array::<32>().map_err(|_| RelayError::Malformed)?;
+        r.finish().map_err(|_| RelayError::Malformed)?;
+        Ok(Collect {
+            queue_id,
+            challenge,
+            retrieval_public,
+            proof,
+            ack,
+        })
+    }
+}
+
 /// The body of a `BlobPut` frame.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BlobPut {
@@ -348,6 +425,7 @@ mod tests {
             (FrameType::Ack, vec![]),
             (FrameType::Refuse, vec![]),
             (FrameType::Retrieve, vec![0u8; 144]),
+            (FrameType::Collect, vec![0u8; 176]),
             (FrameType::BlobPut, vec![0u8; BLOB_PUT_LEN]),
             (FrameType::BlobGet, vec![0u8; 36]),
             (FrameType::BlobChunk, vec![0u8; SEALED_CHUNK_LEN]),
@@ -443,6 +521,29 @@ mod tests {
         };
         assert_eq!(Retrieve::decode(&r.encode()).unwrap(), r);
         assert!(Retrieve::decode(&r.encode()[..70]).is_err());
+    }
+
+    #[test]
+    fn collect_roundtrip_and_it_is_never_mistaken_for_a_retrieve() {
+        let c = Collect {
+            queue_id: [1u8; 16],
+            challenge: [2u8; 32],
+            retrieval_public: [4u8; 32],
+            proof: [3u8; 64],
+            ack: [5u8; 32],
+        };
+        assert_eq!(Collect::decode(&c.encode()).unwrap(), c);
+        assert!(Collect::decode(&c.encode()[..144]).is_err());
+        assert!(Retrieve::decode(&c.encode()).is_err());
+        let f = Frame::new(FrameType::Collect, c.encode());
+        assert_eq!(Frame::decode(&f.encode().unwrap()).unwrap(), f);
+    }
+
+    #[test]
+    fn a_digest_names_exactly_one_record() {
+        assert_eq!(record_digest(&[1, 2, 3]), record_digest(&[1, 2, 3]));
+        assert_ne!(record_digest(&[1, 2, 3]), record_digest(&[1, 2, 4]));
+        assert_ne!(record_digest(&[]), NO_ACK);
     }
 
     #[test]

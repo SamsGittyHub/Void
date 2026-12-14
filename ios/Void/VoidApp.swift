@@ -171,10 +171,7 @@ private struct MainView: View {
             }
             .sheet(
                 isPresented: $state.showingNewContact,
-                onDismiss: {
-                    state.dismissShownInvite()
-                    state.cancelOpenedInvite()
-                }
+                onDismiss: { state.newContactScreenClosed() }
             ) {
                 NewContactView().environmentObject(state)
             }
@@ -324,19 +321,29 @@ private struct NewContactView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Picker("How", selection: $mode) {
-                        Text("Show my code").tag(Mode.showCode)
-                        Text("Scan or paste").tag(Mode.scan)
-                    }
-                    .pickerStyle(.segmented)
-                }
-                .listRowBackground(Color.clear)
+            // Ticks once a second, so what the screen says while waiting can
+            // change the longer it waits.
+            TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                Form {
+                    if let connecting = state.connecting {
+                        connectingSection(connecting)
+                    } else {
+                        Section {
+                            Picker("How", selection: $mode) {
+                                Text("Show my code").tag(Mode.showCode)
+                                Text("Scan or paste").tag(Mode.scan)
+                            }
+                            .pickerStyle(.segmented)
+                        } footer: {
+                            Text("Only one of you needs to do this: one shows a code, the other scans it.")
+                        }
+                        .listRowBackground(Color.clear)
 
-                switch mode {
-                case .showCode: showCode
-                case .scan: scanOrPaste
+                        switch mode {
+                        case .showCode: showCode
+                        case .scan: scanOrPaste(now: timeline.date)
+                        }
+                    }
                 }
             }
             .navigationTitle("Add a contact")
@@ -350,15 +357,81 @@ private struct NewContactView: View {
                 InviteScanSheet { link in state.openInvite(link) }
             }
             .onAppear {
-                // Opened from a tapped link: show its progress, not my code.
+                // Opened from a tapped link, or brought back by an invitation
+                // that arrived: show its progress, not my code.
                 if state.openedInvite != nil { mode = .scan }
+                // Adding someone takes a minute or two of both phones staying
+                // awake: the code being parked, their reply being collected.
+                // A screen that locks itself in the middle pauses all of it.
+                UIApplication.shared.isIdleTimerDisabled = true
             }
+            .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
             .onChange(of: state.openedInvite) { opened in
                 guard let opened else { return }
                 mode = .scan
                 if case .ready(let inviterName, _) = opened.stage, confirmName.isEmpty {
                     confirmName = inviterName
                 }
+            }
+        }
+    }
+
+    // MARK: Connecting
+
+    @ViewBuilder private func connectingSection(_ connection: ConnectingContact) -> some View {
+        Section {
+            VStack(spacing: 14) {
+                if connection.confirmed {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 52))
+                        .foregroundStyle(Theme.verified)
+                    Text("Connected with \(connection.name)")
+                        .font(.title3.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                    Text("You can message each other now.")
+                        .foregroundStyle(.secondary)
+                } else if let remaining = connection.remaining, remaining > 0 {
+                    ProgressView(
+                        value: Double(max(0, connection.total - remaining)),
+                        total: Double(max(1, connection.total)))
+                    Text(
+                        "Sending your reply to \(connection.name) — about \(max(5, remaining * 5)) seconds. "
+                            + "Keep Void open until it's done."
+                    )
+                    .multilineTextAlignment(.center)
+                } else {
+                    ProgressView()
+                    Text(
+                        "Sent. Waiting for \(connection.name)'s phone to pick it up — keep Void open on "
+                            + "both phones. This usually takes under a minute."
+                    )
+                    .multilineTextAlignment(.center)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 18)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("connectingStatus")
+        }
+        Section {
+            Button {
+                state.openConnected(connection.fingerprint)
+            } label: {
+                Label("Open chat", systemImage: "bubble.left.fill")
+            }
+            .accessibilityIdentifier("openConnectedChat")
+            if connection.confirmed {
+                Button("Done") {
+                    state.dismissConnecting()
+                    dismiss()
+                }
+                .accessibilityIdentifier("connectedDone")
+            } else {
+                Button("Add someone else") { state.stopShowingConnection() }
+            }
+        } footer: {
+            if !connection.confirmed {
+                Text("You can close this; Void tells you when it's done, as long as it stays open.")
             }
         }
     }
@@ -370,10 +443,12 @@ private struct NewContactView: View {
             Section {
                 VStack(spacing: 16) {
                     QRCodeImage(content: invite.link)
-                        .padding(14)
+                        .padding(10)
                         .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.white))
-                        .frame(width: 250, height: 250)
+                        .frame(maxWidth: 360)
+                        .aspectRatio(1, contentMode: .fit)
                         .shadow(color: Theme.accent.opacity(0.25), radius: 18, y: 8)
+                        .modifier(FullBrightness())
                         .accessibilityIdentifier("inviteQRCode")
                     HStack(spacing: 8) {
                         if invite.joinedName != nil {
@@ -421,7 +496,11 @@ private struct NewContactView: View {
             }
 
             Section {
-                if invite.joinedName != nil {
+                if let fingerprint = invite.joinedFingerprint {
+                    Button("Open chat") { state.openConnected(fingerprint) }
+                        .accessibilityIdentifier("openJoinedChat")
+                    Button("Done") { dismiss() }
+                } else if invite.joinedName != nil {
                     Button("Done") { dismiss() }
                 } else {
                     Button("Make a code for someone else") {
@@ -485,7 +564,7 @@ private struct NewContactView: View {
             return "Getting it ready…"
         case .some(0):
             return "Ready. Show this code to \(who), or send them the link. "
-                + "Come back to Void after sending it, so it can see them join."
+                + "Keep Void open until they've joined — it takes about a minute after they scan."
         case .some(let remaining):
             if state.isOffline {
                 return "Waiting for the network. The code will work once Void is online."
@@ -499,18 +578,28 @@ private struct NewContactView: View {
 
     // MARK: Scan or paste
 
-    @ViewBuilder private var scanOrPaste: some View {
+    @ViewBuilder private func scanOrPaste(now: Date) -> some View {
         if let opened = state.openedInvite {
             switch opened.stage {
             case .fetching:
+                let waited = now.timeIntervalSince(opened.openedAt)
                 Section {
                     HStack(spacing: 12) {
                         ProgressView()
-                        Text("Getting their invitation…")
+                        Text(waited < 90 ? "Getting their invitation…" : "Still waiting for their invitation…")
+                            .accessibilityIdentifier("fetchingStatus")
                     }
                     Button("Cancel", role: .cancel) { state.cancelOpenedInvite() }
                 } footer: {
-                    Text("This usually takes under a minute. Keep Void open until it's done.")
+                    if waited < 90 {
+                        Text("This finishes about a minute after their code says Ready. Keep Void open.")
+                    } else {
+                        Text(
+                            "Look at their screen: their code is only ready once it says Ready, and only "
+                                + "while Void is open on their phone. This finishes by itself as soon as it is "
+                                + "— keep Void open here too. If they cancelled that code, ask for a new one."
+                        )
+                    }
                 }
             case .ready(let inviterName, let fingerprint):
                 Section {
@@ -542,6 +631,26 @@ private struct NewContactView: View {
                         state.cancelOpenedInvite()
                     }
                 }
+            case .alreadyConnected(let name, let fingerprint):
+                Section {
+                    Label(
+                        "You're already connected with \(name.isEmpty ? "this person" : name).",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .accessibilityIdentifier("alreadyConnectedStatus")
+                    Button("Open chat") { state.openConnected(fingerprint) }
+                }
+                Section {
+                    Button("Connect again") {
+                        state.confirmOpenedInvite(name: "", firstMessage: "", again: true)
+                    }
+                    Button("Cancel", role: .cancel) { state.cancelOpenedInvite() }
+                } footer: {
+                    Text(
+                        "Connect again only if \(name.isEmpty ? "they" : name) can't see you in their Void — "
+                            + "for example, after reinstalling it. Your messages stay as they are."
+                    )
+                }
             case .failed(let message):
                 Section {
                     Text(message)
@@ -560,6 +669,7 @@ private struct NewContactView: View {
                 .buttonStyle(PrimaryButtonStyle())
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
+                .accessibilityIdentifier("scanCodeButton")
             }
             Section {
                 PasteButton(payloadType: String.self) { strings in

@@ -235,6 +235,65 @@ impl QueueStore {
         Ok(q.records.pop_front())
     }
 
+    /// Collect with acknowledgement (D-037): delete the head record only if
+    /// `ack` names it, then return the new head *without* deleting it.
+    ///
+    /// The same challenge and proof rules as [`QueueStore::retrieve`], checked
+    /// before the acknowledgement is looked at, so nobody without retrieval
+    /// authority can delete anything. Returns the record handed out and how
+    /// many wait behind it.
+    pub fn collect<F>(
+        &mut self,
+        queue_id: QueueId,
+        challenge: &[u8; 32],
+        ack: &[u8; 32],
+        now: u64,
+        verify: F,
+    ) -> RelayResult<(Option<StoredRecord>, usize)>
+    where
+        F: FnOnce() -> bool,
+    {
+        let q = match self.queues.get_mut(&queue_id) {
+            Some(q) => q,
+            None => return Err(RelayError::Refused),
+        };
+        let idx = q
+            .challenges
+            .iter()
+            .position(|(c, exp)| c == challenge && *exp > now);
+        let Some(idx) = idx else {
+            return Err(RelayError::Refused);
+        };
+        q.challenges.remove(idx);
+        if !verify() {
+            return Err(RelayError::Refused);
+        }
+
+        let expire = |q: &mut QueueState| {
+            while let Some(front) = q.records.front() {
+                if front.expires_at <= now {
+                    q.records.pop_front();
+                } else {
+                    break;
+                }
+            }
+        };
+        expire(q);
+        if ack != &crate::protocol::NO_ACK {
+            let acknowledged = q
+                .records
+                .front()
+                .is_some_and(|front| &crate::protocol::record_digest(&front.sealed) == ack);
+            if acknowledged {
+                q.records.pop_front();
+                expire(q);
+            }
+        }
+        let head = q.records.front().cloned();
+        let behind = q.records.len().saturating_sub(1);
+        Ok((head, behind))
+    }
+
     /// How many records are waiting in a queue.
     #[must_use]
     pub fn pending(&self, queue_id: &QueueId) -> usize {
@@ -337,6 +396,95 @@ mod tests {
         for i in 0..3u8 {
             assert_eq!(collect(&mut s, q, 1000).unwrap().unwrap().sealed[0], i);
         }
+    }
+
+    fn acked(
+        s: &mut QueueStore,
+        q: QueueId,
+        ack: &[u8; 32],
+        now: u64,
+    ) -> RelayResult<(Option<StoredRecord>, usize)> {
+        let c = s.issue_challenge(q, now).unwrap();
+        s.collect(q, &c, ack, now, || true)
+    }
+
+    fn numbered(i: u8) -> Vec<u8> {
+        let mut r = sealed();
+        r[0] = i;
+        r
+    }
+
+    #[test]
+    fn collect_keeps_a_record_until_it_is_acknowledged() {
+        use crate::protocol::{record_digest, NO_ACK};
+        let mut s = store();
+        let q = [1u8; 16];
+        for i in 0..3u8 {
+            s.deposit(q, &numbered(i), 1000).unwrap();
+        }
+        // Delivered, not deleted: asking again without an acknowledgement —
+        // the answer having been lost — gets the same record.
+        let (first, behind) = acked(&mut s, q, &NO_ACK, 1000).unwrap();
+        let first = first.unwrap();
+        assert_eq!((first.sealed[0], behind), (0, 2));
+        let (again, _) = acked(&mut s, q, &NO_ACK, 1000).unwrap();
+        assert_eq!(again.unwrap(), first);
+        assert_eq!(s.pending(&q), 3);
+
+        // Acknowledged: gone, and the next one is delivered in its place.
+        let (second, behind) = acked(&mut s, q, &record_digest(&first.sealed), 1000).unwrap();
+        let second = second.unwrap();
+        assert_eq!((second.sealed[0], behind), (1, 1));
+        assert_eq!(s.pending(&q), 2);
+
+        // The same acknowledgement again — its answer was lost — deletes
+        // nothing more: it no longer names the head.
+        let (still, _) = acked(&mut s, q, &record_digest(&first.sealed), 1000).unwrap();
+        assert_eq!(still.unwrap(), second);
+        assert_eq!(s.pending(&q), 2);
+
+        let (third, _) = acked(&mut s, q, &record_digest(&second.sealed), 1000).unwrap();
+        let third = third.unwrap();
+        let (none, behind) = acked(&mut s, q, &record_digest(&third.sealed), 1000).unwrap();
+        assert_eq!((none, behind), (None, 0));
+        assert_eq!(s.pending(&q), 0);
+    }
+
+    #[test]
+    fn collect_needs_the_same_authority_as_retrieve() {
+        use crate::protocol::record_digest;
+        let mut s = store();
+        let q = [1u8; 16];
+        s.deposit(q, &numbered(7), 0).unwrap();
+        let c = s.issue_challenge(q, 0).unwrap();
+        // A bad proof must not delete, even with the right acknowledgement.
+        assert!(s
+            .collect(q, &c, &record_digest(&numbered(7)), 0, || false)
+            .is_err());
+        assert!(s
+            .collect(q, &c, &record_digest(&numbered(7)), 0, || true)
+            .is_err());
+        assert_eq!(s.pending(&q), 1);
+        assert!(s
+            .collect(
+                [9u8; 16],
+                &[0u8; 32],
+                &record_digest(&numbered(7)),
+                0,
+                || true
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn collect_never_delivers_an_expired_record() {
+        use crate::protocol::NO_ACK;
+        let mut s = store();
+        let q = [1u8; 16];
+        s.deposit(q, &numbered(1), 0).unwrap();
+        s.deposit(q, &numbered(2), DEFAULT_TTL_SECONDS).unwrap();
+        let (got, behind) = acked(&mut s, q, &NO_ACK, DEFAULT_TTL_SECONDS + 1).unwrap();
+        assert_eq!((got.unwrap().sealed[0], behind), (2, 0));
     }
 
     #[test]

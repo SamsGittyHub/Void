@@ -542,6 +542,28 @@ Frame = u8(type) || u8(0) || u16(0) || u32(body_len) || raw(body) || raw(padding
 | 11 BlobGet | C→R | `raw(token : 32) \|\| u32(index)` |
 | 12 BlobChunk | R→C | `raw(sealed_chunk : 2000)` |
 | 13 BlobDelete | C→R | `raw(token : 32)` |
+| 14 Collect | C→R | `queue_id \|\| challenge \|\| retrieval_public \|\| proof \|\| raw(ack : 32)` |
+
+**Collect** (D-037) is Retrieve with an acknowledgement. The relay checks the
+challenge and proof exactly as for Retrieve; then, if `ack` equals
+`record_digest` of the record at the head of the queue, it deletes that
+record; then it answers with the record now at the head — **without deleting
+it** — and how many wait behind it. `ack` of all zeros acknowledges nothing,
+and an `ack` that matches nothing is ignored, so repeating a request whose
+answer was lost is harmless. A client processes each record, and has written
+what it must keep to disk, before the request that acknowledges it goes out;
+a record whose answer is lost on the way is delivered again, not lost, and a
+client recognises one it has already processed by its digest.
+
+```
+record_digest = BLAKE3("void/v1/relay/collect-ack" || sealed)
+```
+
+Retrieve (type 4) still deletes as it delivers, for clients from before
+Collect. A relay from before Collect answers type 14 with Refuse, as it does
+any frame it does not know; a client that gets that answer to its first
+Collect asks again with Retrieve, and if that is answered, collects from that
+relay the old way for the rest of the connection.
 
 **Refusals carry no reason.** A relay distinguishing "bad proof" from "unknown
 queue" from "rate limited" is an oracle for probing which queues exist.
@@ -644,7 +666,14 @@ kind 1 = Text         body = UTF-8
 kind 2 = Call         body = CallSignal (§13b)
 kind 3 = Attachment   body = Attachment (§13c)
 kind 4 = Group        body = GroupMessage (§13d)
+kind 5 = Confirm      body = empty
 ```
+
+**Confirm** (D-038) says "I have this session, and it is the one I send on."
+Whoever accepts a handshake sends one at once, so the side that scanned learns
+it is connected; and when two sessions with one contact are in play, each end
+sends one on the session it settles on. It is never shown. A client from
+before it cannot decode it and drops it, which is all it needs to do.
 
 An unknown kind is an error, never a silent drop — a message a client cannot
 read must not look to the sender like delivery.
