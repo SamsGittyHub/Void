@@ -28,7 +28,7 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -47,7 +47,7 @@ jobs:
     name: "FR-TRANS-02 — no WebRTC/ICE/STUN/TURN"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo generate-lockfile
       - run: ./scripts/check_banned_symbols.sh
@@ -56,21 +56,21 @@ jobs:
     name: "FR-TRANS-03 — no network outside Tor"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: ./scripts/check_no_direct_network.sh
 
   dependency-policy:
     name: "NFR-SEC-07 — dependency and unsafe policy"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: ./scripts/check_deps.sh
 
   reproducible:
     name: "NFR-SEC-04 — reproducible core"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: ./scripts/check_reproducible.sh
 
@@ -81,7 +81,7 @@ jobs:
     # banned crates. deny.toml says where Arti's tree is let through and why,
     # including the one advisory excepted; .cargo/audit.toml mirrors it.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install cargo-audit cargo-deny --locked
       - run: cargo audit
@@ -95,7 +95,7 @@ jobs:
     # as gross as an early-exit comparison; see its header for the limits.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: dudect-style timing analysis
         # NFR-SEC-03 requires constant-time implementations "verified with
@@ -113,7 +113,7 @@ jobs:
     # code that makes it so for undefined behaviour, which a passing ordinary
     # test cannot rule out.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install nightly with Miri
         run: rustup toolchain install nightly --profile minimal --component miri,rust-src
       - name: Run the handle tests under Miri
@@ -132,7 +132,7 @@ jobs:
     # cleanly and fails only at runtime on a phone. The scripts' headers say
     # what this covers and what only the ios and android jobs can.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-java@v4
         with:
@@ -148,7 +148,7 @@ jobs:
     name: "Android app — build and lint"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -165,7 +165,7 @@ jobs:
     name: "iOS app — build and test"
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
@@ -198,7 +198,7 @@ jobs:
       # signing identity, so there is no long-lived key to steal or lose.
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: sigstore/cosign-installer@v3
       - name: Build the core twice and record its hashes
