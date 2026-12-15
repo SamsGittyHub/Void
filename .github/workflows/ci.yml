@@ -228,7 +228,7 @@ jobs:
         #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
         #     --certificate-identity "https://github.com/<owner>/<repo>/.github/workflows/ci.yml@refs/tags/<tag>"
         run: cosign sign-blob --yes --bundle core-hashes.sigstore.json core-hashes.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: core-hashes
           path: |
