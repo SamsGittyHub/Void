@@ -549,6 +549,7 @@ impl Engine {
         content: &Content,
         record: Option<u64>,
     ) -> ClientResult<u64> {
+        let clock = self.clock;
         let session = self
             .sessions
             .get_mut(fingerprint)
@@ -560,7 +561,7 @@ impl Engine {
         let encrypted = session.established.ratchet.encrypt(&plaintext);
         plaintext.zeroize();
         let payload = encrypted.map_err(|_| ClientError::Protocol)?.encode();
-        let deposit_key = session.established.send_queue.deposit_key();
+        let deposit_key = super::send_key(&session.established, clock);
         self.persist_session(*fingerprint)?;
         let message_id = new_message_id()?;
         if let (Some(record), Some(persisted)) = (record, self.persisted.as_mut()) {

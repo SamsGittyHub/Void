@@ -16,8 +16,9 @@
 
 use alloc::vec::Vec;
 
-use crate::chacha;
-use crate::poly1305::Poly1305;
+use chacha20poly1305::aead::AeadInOut;
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, XChaCha20Poly1305};
+
 use crate::{CryptoError, Result};
 
 /// Key length in bytes.
@@ -29,33 +30,19 @@ pub const XNONCE_LEN: usize = 24;
 /// Authentication tag length.
 pub const TAG_LEN: usize = 16;
 
-fn poly_key(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN]) -> [u8; 32] {
-    let b = chacha::block(key, 0, nonce);
-    let mut k = [0u8; 32];
-    k.copy_from_slice(&b[..32]);
-    k
-}
-
-fn mac_over(otk: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; TAG_LEN] {
-    let mut p = Poly1305::new(otk);
-    p.update(aad);
-    let aad_pad = (16 - (aad.len() % 16)) % 16;
-    p.update(&[0u8; 16][..aad_pad]);
-    p.update(ciphertext);
-    let ct_pad = (16 - (ciphertext.len() % 16)) % 16;
-    p.update(&[0u8; 16][..ct_pad]);
-    p.update(&(aad.len() as u64).to_le_bytes());
-    p.update(&(ciphertext.len() as u64).to_le_bytes());
-    p.finalize()
-}
+// Until D-045 the cipher, the MAC and HChaCha20 here were this project's own.
+// They are now RustCrypto's `chacha20poly1305` — the crate NCC Group audited
+// in 2020 — behind the same functions, so nothing above this file changed.
 
 /// Encrypt in place, appending the tag. `buf` grows by `TAG_LEN`.
 pub fn seal_in_place(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], aad: &[u8], buf: &mut Vec<u8>) {
-    let mut otk = poly_key(key, nonce);
-    chacha::apply_keystream(key, 1, nonce, buf);
-    let tag = mac_over(&otk, aad, buf);
+    let cipher = ChaCha20Poly1305::new(&(*key).into());
+    let tag = cipher
+        .encrypt_inout_detached(&(*nonce).into(), aad, buf.as_mut_slice().into())
+        // The only error is a message longer than 256 GiB; nothing Void seals
+        // is within a factor of a thousand of that.
+        .expect("ChaCha20-Poly1305 input within the RFC 8439 length limit");
     buf.extend_from_slice(&tag);
-    crate::zeroize::Zeroize::zeroize(&mut otk);
 }
 
 /// Encrypt, returning ciphertext || tag.
@@ -68,7 +55,7 @@ pub fn seal(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], aad: &[u8], plaintext:
 
 /// Decrypt ciphertext || tag. Returns `Invalid` on any authentication failure.
 ///
-/// The plaintext is only written out after the tag verifies, so a caller can
+/// The plaintext is only returned after the tag verifies, so a caller can
 /// never accidentally act on unauthenticated data.
 pub fn open(
     key: &[u8; KEY_LEN],
@@ -80,15 +67,22 @@ pub fn open(
         return Err(CryptoError::Invalid);
     }
     let (ct, tag) = sealed.split_at(sealed.len() - TAG_LEN);
-    let mut otk = poly_key(key, nonce);
-    let expected = mac_over(&otk, aad, ct);
-    crate::zeroize::Zeroize::zeroize(&mut otk);
-    if !crate::ct::eq(&expected, tag) {
-        return Err(CryptoError::Invalid);
-    }
+    let mut tag_bytes = [0u8; TAG_LEN];
+    tag_bytes.copy_from_slice(tag);
     let mut pt = ct.to_vec();
-    chacha::apply_keystream(key, 1, nonce, &mut pt);
-    Ok(pt)
+    let cipher = ChaCha20Poly1305::new(&(*key).into());
+    match cipher.decrypt_inout_detached(
+        &(*nonce).into(),
+        aad,
+        pt.as_mut_slice().into(),
+        &tag_bytes.into(),
+    ) {
+        Ok(()) => Ok(pt),
+        Err(_) => {
+            crate::zeroize::Zeroize::zeroize(&mut pt);
+            Err(CryptoError::Invalid)
+        }
+    }
 }
 
 /// XChaCha20-Poly1305 seal with a 24-byte nonce.
@@ -99,11 +93,13 @@ pub fn xseal(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Vec<u8> {
-    let (subkey, subnonce) = xchacha_split(key, nonce);
-    let out = seal(&subkey, &subnonce, aad, plaintext);
-    let mut sk = subkey;
-    crate::zeroize::Zeroize::zeroize(&mut sk);
-    out
+    let cipher = XChaCha20Poly1305::new(&(*key).into());
+    let mut buf = plaintext.to_vec();
+    let tag = cipher
+        .encrypt_inout_detached(&(*nonce).into(), aad, buf.as_mut_slice().into())
+        .expect("XChaCha20-Poly1305 input within the length limit");
+    buf.extend_from_slice(&tag);
+    buf
 }
 
 /// XChaCha20-Poly1305 open with a 24-byte nonce.
@@ -113,23 +109,26 @@ pub fn xopen(
     aad: &[u8],
     sealed: &[u8],
 ) -> Result<Vec<u8>> {
-    let (subkey, subnonce) = xchacha_split(key, nonce);
-    let out = open(&subkey, &subnonce, aad, sealed);
-    let mut sk = subkey;
-    crate::zeroize::Zeroize::zeroize(&mut sk);
-    out
-}
-
-fn xchacha_split(
-    key: &[u8; KEY_LEN],
-    nonce: &[u8; XNONCE_LEN],
-) -> ([u8; KEY_LEN], [u8; NONCE_LEN]) {
-    let mut n16 = [0u8; 16];
-    n16.copy_from_slice(&nonce[..16]);
-    let subkey = chacha::hchacha20(key, &n16);
-    let mut subnonce = [0u8; NONCE_LEN];
-    subnonce[4..].copy_from_slice(&nonce[16..]);
-    (subkey, subnonce)
+    if sealed.len() < TAG_LEN {
+        return Err(CryptoError::Invalid);
+    }
+    let (ct, tag) = sealed.split_at(sealed.len() - TAG_LEN);
+    let mut tag_bytes = [0u8; TAG_LEN];
+    tag_bytes.copy_from_slice(tag);
+    let mut pt = ct.to_vec();
+    let cipher = XChaCha20Poly1305::new(&(*key).into());
+    match cipher.decrypt_inout_detached(
+        &(*nonce).into(),
+        aad,
+        pt.as_mut_slice().into(),
+        &tag_bytes.into(),
+    ) {
+        Ok(()) => Ok(pt),
+        Err(_) => {
+            crate::zeroize::Zeroize::zeroize(&mut pt);
+            Err(CryptoError::Invalid)
+        }
+    }
 }
 
 /// Build a 12-byte nonce from a 64-bit counter, with the top 4 bytes zero.
@@ -191,6 +190,27 @@ mod tests {
         let n = [2u8; 12];
         assert!(open(&k, &n, b"", b"").is_err());
         assert!(open(&k, &n, b"", &[0u8; 15]).is_err());
+    }
+
+    #[test]
+    fn xchacha_draft_vector() {
+        // draft-irtf-cfrg-xchacha-03, appendix A.3.1.
+        let key =
+            unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f").unwrap();
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&key);
+        let nonce = unhex("404142434445464748494a4b4c4d4e4f5051525354555657").unwrap();
+        let mut n = [0u8; 24];
+        n.copy_from_slice(&nonce);
+        let aad = unhex("50515253c0c1c2c3c4c5c6c7").unwrap();
+        let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let sealed = xseal(&k, &n, &aad, pt);
+        assert_eq!(hex(&sealed[..16]), "bd6d179d3e83d43b9576579493c0e939");
+        assert_eq!(
+            hex(&sealed[sealed.len() - 16..]),
+            "c0875924c1c7987947deafd8780acf49"
+        );
+        assert_eq!(xopen(&k, &n, &aad, &sealed).unwrap(), pt.to_vec());
     }
 
     #[test]

@@ -1,25 +1,35 @@
-//! Argon2id (RFC 9106).
+//! Argon2id (RFC 9106), from RustCrypto's `argon2`.
 //!
-//! Two call sites, both from FR-STOR-01 and FR-REC-02:
+//! Three call sites, from FR-STOR-01, FR-STOR-02 and FR-REC-02:
 //!
-//! 1. Deriving the database encryption key from a user passphrase.
-//! 2. Deriving the encrypted-export key from an export passphrase.
+//! 1. Deriving a database key from a passphrase (`SoftwareVault`; the apps
+//!    use a hardware-held key instead and never run this).
+//! 2. Checking the unlock and duress PINs (`PinVerifier`).
+//! 3. Deriving the encrypted-export key from an export passphrase.
 //!
 //! The default parameters below follow RFC 9106's first recommended option
 //! scaled for a phone: 64 MiB, 3 passes, 4 lanes. On a 2022-era device this is
 //! roughly 100-200 ms, which is a tolerable unlock delay and a painful
 //! per-guess cost for an offline attacker holding a seized device.
+//!
+//! ## Why this is no longer this project's own code (D-045)
+//!
+//! The Argon2id that was here produced non-standard output whenever a lane's
+//! first segment was longer than two blocks — every real parameter set: in
+//! the first quarter of the first pass, the reference implementation
+//! generates the first block of pseudo-random addresses before the loop, and
+//! this one did not, so blocks 2 to 127 of each lane were indexed from an
+//! all-zero address block. RFC 9106's one test vector (32 KiB, four lanes)
+//! has two-block segments and could not see it. Nothing shipped depended on
+//! the output — no PIN, duress PIN or export had reached the app — and it was
+//! replaced by the `argon2` crate rather than patched. The vectors at the
+//! bottom of this file, from the reference implementation (`phc-winner-argon2`)
+//! and at the sizes Void actually uses, are what would have caught it.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::blake2b::Blake2b;
 use crate::{CryptoError, Result};
-
-const BLOCK_SIZE: usize = 1024;
-const SYNC_POINTS: u32 = 4;
-const ARGON2_ID: u32 = 2;
-const VERSION: u32 = 0x13;
 
 /// Argon2id cost parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,146 +75,12 @@ impl Params {
     };
 }
 
-type Block = [u64; 128];
-
-fn blake2b_long(out: &mut [u8], input: &[&[u8]]) {
-    let out_len = out.len();
-    if out_len <= 64 {
-        let mut h = Blake2b::new(out_len);
-        h.update(&(out_len as u32).to_le_bytes());
-        for p in input {
-            h.update(p);
-        }
-        h.finalize_into(out);
-        return;
-    }
-    let mut buf = [0u8; 64];
-    let mut h = Blake2b::new(64);
-    h.update(&(out_len as u32).to_le_bytes());
-    for p in input {
-        h.update(p);
-    }
-    h.finalize_into(&mut buf);
-    out[..32].copy_from_slice(&buf[..32]);
-    let mut produced = 32;
-    while out_len - produced > 64 {
-        let mut h = Blake2b::new(64);
-        h.update(&buf);
-        h.finalize_into(&mut buf);
-        out[produced..produced + 32].copy_from_slice(&buf[..32]);
-        produced += 32;
-    }
-    let remaining = out_len - produced;
-    let mut h = Blake2b::new(remaining);
-    h.update(&buf);
-    h.finalize_into(&mut out[produced..]);
-}
-
-#[inline(always)]
-fn fbla_mka(x: u64, y: u64) -> u64 {
-    x.wrapping_add(y)
-        .wrapping_add(2u64.wrapping_mul((x & 0xFFFF_FFFF).wrapping_mul(y & 0xFFFF_FFFF)))
-}
-
-#[inline(always)]
-fn g_arg(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize) {
-    v[a] = fbla_mka(v[a], v[b]);
-    v[d] = (v[d] ^ v[a]).rotate_right(32);
-    v[c] = fbla_mka(v[c], v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(24);
-    v[a] = fbla_mka(v[a], v[b]);
-    v[d] = (v[d] ^ v[a]).rotate_right(16);
-    v[c] = fbla_mka(v[c], v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(63);
-}
-
-fn permute(v: &mut [u64; 16]) {
-    g_arg(v, 0, 4, 8, 12);
-    g_arg(v, 1, 5, 9, 13);
-    g_arg(v, 2, 6, 10, 14);
-    g_arg(v, 3, 7, 11, 15);
-    g_arg(v, 0, 5, 10, 15);
-    g_arg(v, 1, 6, 11, 12);
-    g_arg(v, 2, 7, 8, 13);
-    g_arg(v, 3, 4, 9, 14);
-}
-
-fn compress_block(dst: &mut Block, prev: &Block, refb: &Block, with_xor: bool) {
-    let mut r = [0u64; 128];
-    for i in 0..128 {
-        r[i] = prev[i] ^ refb[i];
-    }
-    let mut q = r;
-
-    // Row rounds
-    for i in 0..8 {
-        let mut v = [0u64; 16];
-        v.copy_from_slice(&q[16 * i..16 * i + 16]);
-        permute(&mut v);
-        q[16 * i..16 * i + 16].copy_from_slice(&v);
-    }
-    // Column rounds
-    for i in 0..8 {
-        let idx = [
-            2 * i,
-            2 * i + 1,
-            2 * i + 16,
-            2 * i + 17,
-            2 * i + 32,
-            2 * i + 33,
-            2 * i + 48,
-            2 * i + 49,
-            2 * i + 64,
-            2 * i + 65,
-            2 * i + 80,
-            2 * i + 81,
-            2 * i + 96,
-            2 * i + 97,
-            2 * i + 112,
-            2 * i + 113,
-        ];
-        let mut v = [0u64; 16];
-        for (k, &j) in idx.iter().enumerate() {
-            v[k] = q[j];
-        }
-        permute(&mut v);
-        for (k, &j) in idx.iter().enumerate() {
-            q[j] = v[k];
-        }
-    }
-
-    for i in 0..128 {
-        let val = q[i] ^ r[i];
-        if with_xor {
-            dst[i] ^= val;
-        } else {
-            dst[i] = val;
-        }
-    }
-}
-
-fn block_to_bytes(b: &Block) -> Vec<u8> {
-    let mut out = Vec::with_capacity(BLOCK_SIZE);
-    for w in b.iter() {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
-fn bytes_to_block(bytes: &[u8]) -> Block {
-    let mut b = [0u64; 128];
-    for i in 0..128 {
-        let mut w = [0u8; 8];
-        w.copy_from_slice(&bytes[8 * i..8 * i + 8]);
-        b[i] = u64::from_le_bytes(w);
-    }
-    b
-}
-
 /// Derive a key with Argon2id.
 ///
-/// Returns `BadLength` for parameters outside RFC 9106's allowed ranges rather
-/// than silently clamping them.
+/// `secret` is RFC 9106's optional key K, `associated` its associated data X
+/// (at most 32 bytes here, the `argon2` crate's limit). Returns `BadLength`
+/// for parameters outside RFC 9106's allowed ranges — including memory below
+/// eight blocks per lane — rather than silently adjusting them.
 pub fn hash(
     password: &[u8],
     salt: &[u8],
@@ -212,177 +88,41 @@ pub fn hash(
     secret: &[u8],
     associated: &[u8],
 ) -> Result<Vec<u8>> {
-    if params.lanes == 0 || params.t_cost == 0 || salt.len() < 8 || params.out_len < 4 {
+    if params.lanes == 0
+        || params.t_cost == 0
+        || salt.len() < 8
+        || params.out_len < 4
+        || params.m_cost < params.lanes.saturating_mul(8)
+    {
         return Err(CryptoError::BadLength);
     }
-    let lanes = params.lanes;
-    let min_memory = 8 * lanes;
-    let m_cost = core::cmp::max(params.m_cost, min_memory);
-    let memory_blocks = (m_cost / (SYNC_POINTS * lanes)) * (SYNC_POINTS * lanes);
-    let lane_length = memory_blocks / lanes;
-    let segment_length = lane_length / SYNC_POINTS;
-
-    // H_0
-    let mut h0 = [0u8; 64];
-    {
-        let mut h = Blake2b::new(64);
-        h.update(&lanes.to_le_bytes());
-        h.update(&(params.out_len as u32).to_le_bytes());
-        h.update(&m_cost.to_le_bytes());
-        h.update(&params.t_cost.to_le_bytes());
-        h.update(&VERSION.to_le_bytes());
-        h.update(&ARGON2_ID.to_le_bytes());
-        h.update(&(password.len() as u32).to_le_bytes());
-        h.update(password);
-        h.update(&(salt.len() as u32).to_le_bytes());
-        h.update(salt);
-        h.update(&(secret.len() as u32).to_le_bytes());
-        h.update(secret);
-        h.update(&(associated.len() as u32).to_le_bytes());
-        h.update(associated);
-        h.finalize_into(&mut h0);
+    let mut builder = argon2::ParamsBuilder::new();
+    builder
+        .m_cost(params.m_cost)
+        .t_cost(params.t_cost)
+        .p_cost(params.lanes)
+        .output_len(params.out_len);
+    if !associated.is_empty() {
+        let data = argon2::AssociatedData::new(associated).map_err(|_| CryptoError::BadLength)?;
+        builder.data(data);
     }
-
-    let mut memory: Vec<Block> = vec![[0u64; 128]; memory_blocks as usize];
-
-    // First two blocks of each lane.
-    for lane in 0..lanes {
-        for idx in 0..2u32 {
-            let mut buf = vec![0u8; BLOCK_SIZE];
-            blake2b_long(&mut buf, &[&h0, &idx.to_le_bytes(), &lane.to_le_bytes()]);
-            memory[(lane * lane_length + idx) as usize] = bytes_to_block(&buf);
-        }
-    }
-
-    for pass in 0..params.t_cost {
-        for slice in 0..SYNC_POINTS {
-            for lane in 0..lanes {
-                // Argon2id: first pass, first two slices use data-independent
-                // addressing; everything else is data-dependent.
-                let data_independent = pass == 0 && slice < 2;
-                let mut address_block: Block = [0u64; 128];
-                let mut input_block: Block = [0u64; 128];
-                let mut zero_block: Block = [0u64; 128];
-                if data_independent {
-                    input_block[0] = pass as u64;
-                    input_block[1] = lane as u64;
-                    input_block[2] = slice as u64;
-                    input_block[3] = memory_blocks as u64;
-                    input_block[4] = params.t_cost as u64;
-                    input_block[5] = ARGON2_ID as u64;
-                }
-
-                let start = if pass == 0 && slice == 0 { 2 } else { 0 };
-                for index in start..segment_length {
-                    let cur_offset = lane * lane_length + slice * segment_length + index;
-                    let prev_offset = if cur_offset % lane_length == 0 {
-                        cur_offset + lane_length - 1
-                    } else {
-                        cur_offset - 1
-                    };
-
-                    let (pseudo_rand_lo, pseudo_rand_hi) = if data_independent {
-                        let i_in_seg = index % 128;
-                        if i_in_seg == 0 {
-                            input_block[6] += 1;
-                            let ib = input_block;
-                            compress_block(&mut address_block, &zero_block, &ib, false);
-                            let ab = address_block;
-                            compress_block(&mut address_block, &zero_block, &ab, false);
-                            zero_block = [0u64; 128];
-                        }
-                        let w = address_block[i_in_seg as usize];
-                        ((w & 0xFFFF_FFFF) as u32, (w >> 32) as u32)
-                    } else {
-                        let w = memory[prev_offset as usize][0];
-                        ((w & 0xFFFF_FFFF) as u32, (w >> 32) as u32)
-                    };
-
-                    let ref_lane = if pass == 0 && slice == 0 {
-                        lane
-                    } else {
-                        pseudo_rand_hi % lanes
-                    };
-
-                    let ref_index = index_alpha(
-                        pass,
-                        slice,
-                        index,
-                        pseudo_rand_lo,
-                        ref_lane == lane,
-                        lane_length,
-                        segment_length,
-                    );
-
-                    let ref_offset = ref_lane * lane_length + ref_index;
-                    let prev = memory[prev_offset as usize];
-                    let refb = memory[ref_offset as usize];
-                    let mut cur = memory[cur_offset as usize];
-                    compress_block(&mut cur, &prev, &refb, pass > 0);
-                    memory[cur_offset as usize] = cur;
-                }
-            }
-        }
-    }
-
-    // XOR the last block of every lane.
-    let mut final_block = memory[(lane_length - 1) as usize];
-    for lane in 1..lanes {
-        let b = memory[(lane * lane_length + lane_length - 1) as usize];
-        for i in 0..128 {
-            final_block[i] ^= b[i];
-        }
-    }
-
+    let built = builder.build().map_err(|_| CryptoError::BadLength)?;
+    let context = if secret.is_empty() {
+        argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, built)
+    } else {
+        argon2::Argon2::new_with_secret(
+            secret,
+            argon2::Algorithm::Argon2id,
+            argon2::Version::V0x13,
+            built,
+        )
+        .map_err(|_| CryptoError::BadLength)?
+    };
     let mut out = vec![0u8; params.out_len];
-    blake2b_long(&mut out, &[&block_to_bytes(&final_block)]);
-
-    // Wipe the memory array: it is full of password-derived material.
-    for b in memory.iter_mut() {
-        for w in b.iter_mut() {
-            *w = 0;
-        }
-    }
+    context
+        .hash_password_into(password, salt, &mut out)
+        .map_err(|_| CryptoError::BadLength)?;
     Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn index_alpha(
-    pass: u32,
-    slice: u32,
-    index: u32,
-    pseudo_rand: u32,
-    same_lane: bool,
-    lane_length: u32,
-    segment_length: u32,
-) -> u32 {
-    let reference_area_size: u32 = if pass == 0 {
-        if slice == 0 {
-            index - 1
-        } else if same_lane {
-            slice * segment_length + index - 1
-        } else {
-            slice * segment_length - if index == 0 { 1 } else { 0 }
-        }
-    } else if same_lane {
-        lane_length - segment_length + index - 1
-    } else {
-        lane_length - segment_length - if index == 0 { 1 } else { 0 }
-    };
-
-    let mut relative_position = pseudo_rand as u64;
-    relative_position = (relative_position * relative_position) >> 32;
-    relative_position = (reference_area_size as u64)
-        - 1
-        - (((reference_area_size as u64) * relative_position) >> 32);
-
-    let start_position: u32 = if pass != 0 && slice != SYNC_POINTS - 1 {
-        (slice + 1) * segment_length
-    } else {
-        0
-    };
-
-    (((start_position as u64) + relative_position) % (lane_length as u64)) as u32
 }
 
 /// Convenience: derive a 32-byte key with Void's default parameters.
@@ -416,6 +156,110 @@ mod tests {
             hex(&out),
             "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
         );
+    }
+
+    /// Reference outputs at the sizes the bug lived at, from the reference
+    /// implementation (`phc-winner-argon2`, Homebrew's `argon2` CLI 20190702):
+    /// `printf <password> | argon2 <salt> -id -t T -k M -p P -l 32 -r`.
+    /// The last two are phc-winner-argon2's own test vectors.
+    /// (password, salt, passes, KiB, lanes, expected output)
+    type Vector = (&'static [u8], &'static [u8], u32, u32, u32, &'static str);
+    const REFERENCE: &[Vector] = &[
+        (
+            b"correct horse battery staple",
+            b"void-salt-16bytes",
+            1,
+            1024,
+            1,
+            "06c991355f7d5e8215235a792ba1b399ba8c7c4f6d23b4f89d87d6b06326dfc8",
+        ),
+        (
+            b"correct horse battery staple",
+            b"void-salt-16bytes",
+            2,
+            4096,
+            2,
+            "5f4895b754dc75fd628a0921c077d59b7c46483b9d4e8ae3361386472b8a3aee",
+        ),
+        (
+            b"correct horse battery staple",
+            b"void-salt-16bytes",
+            1,
+            8192,
+            3,
+            "242f629985990ff1c751ff970311d66e27a0e3229da73ba10312dd48210bb276",
+        ),
+        (
+            b"password",
+            b"somesalt",
+            2,
+            256,
+            2,
+            "6d093c501fd5999645e0ea3bf620d7b8be7fd2db59c20d9fff9539da2bf57037",
+        ),
+        (
+            b"password",
+            b"somesalt",
+            2,
+            65536,
+            1,
+            "09316115d5cf24ed5a15a31a3ba326e5cf32edc24702987c02b6566f61913cf7",
+        ),
+    ];
+
+    #[test]
+    fn matches_the_reference_implementation() {
+        for &(password, salt, t_cost, m_cost, lanes, expected) in REFERENCE {
+            let params = Params {
+                m_cost,
+                t_cost,
+                lanes,
+                out_len: 32,
+            };
+            let out = hash(password, salt, params, &[], &[]).unwrap();
+            assert_eq!(hex(&out), expected, "t={t_cost} m={m_cost} p={lanes}");
+        }
+    }
+
+    #[test]
+    fn voids_own_parameters_match_the_reference_implementation() {
+        // The two parameter sets Void ships, at full size: 64 MiB and 256 MiB.
+        let pw = b"correct horse battery staple";
+        let salt = b"void-salt-16bytes";
+        assert_eq!(
+            hex(&hash(pw, salt, Params::DEFAULT, &[], &[]).unwrap()),
+            "0fc5f70a1494dd2aebe23b7b8c645a15f43dab0e523cd6e0bb42273a6294f7ad"
+        );
+        assert_eq!(
+            hex(&hash(pw, salt, Params::EXPORT, &[], &[]).unwrap()),
+            "f0035d5f1e041097d12279b672dba5a6ab98d0c72439f52a1d05255119e4430e"
+        );
+    }
+
+    #[test]
+    fn reference_vector_at_256_mib_one_lane() {
+        // phc-winner-argon2's test vector at 2^18 KiB.
+        let params = Params {
+            m_cost: 262_144,
+            t_cost: 2,
+            lanes: 1,
+            out_len: 32,
+        };
+        assert_eq!(
+            hex(&hash(b"password", b"somesalt", params, &[], &[]).unwrap()),
+            "78fe1ec91fb3aa5657d72e710854e4c3d9b9198c742f9616c2f085bed95b2e8c"
+        );
+    }
+
+    #[test]
+    fn too_little_memory_for_the_lanes_is_refused() {
+        let p = Params {
+            m_cost: 31,
+            t_cost: 1,
+            lanes: 4,
+            out_len: 32,
+        };
+        assert!(hash(b"pw", b"saltsalt", p, &[], &[]).is_err());
     }
 
     #[test]

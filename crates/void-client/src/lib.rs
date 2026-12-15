@@ -19,6 +19,7 @@
 
 pub mod attachment;
 pub mod engine;
+pub mod lanes;
 pub mod scheduler;
 pub mod transport;
 
@@ -83,6 +84,12 @@ pub enum ClientError {
     NotInGroup,
     /// A group can have at most `void_proto::group::MAX_MEMBERS` members.
     GroupTooLarge,
+    /// That person is blocked (D-047): no session with them is made, either
+    /// way.
+    Blocked,
+    /// A recovery file did not open: the passphrase is wrong or the file is
+    /// damaged — one error, as for every decryption (D-047).
+    BadPassphrase,
     /// System entropy was unavailable.
     Entropy,
     /// The local encrypted store failed to read, write, or authenticate a
@@ -118,6 +125,8 @@ impl core::fmt::Display for ClientError {
             ClientError::Cancelled => "cancelled",
             ClientError::NotInGroup => "not in that group",
             ClientError::GroupTooLarge => "too many members for one group",
+            ClientError::Blocked => "you blocked this person",
+            ClientError::BadPassphrase => "the passphrase is wrong, or the file is damaged",
             ClientError::Entropy => "system entropy unavailable",
             ClientError::Storage => "local storage failed to read, write, or authenticate",
         };

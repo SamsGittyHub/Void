@@ -36,13 +36,16 @@ struct ProtectionScreen: View {
         ),
         (
             "We never learn who you talk to",
-            "There is no account, no phone number, no address book on any server. "
-                + "The servers that carry your messages cannot tell that two of them "
-                + "belong to the same conversation."
+            "There is no account, no phone number, no address book on any server. The "
+                + "server that carries your messages sees only anonymous mailboxes: each "
+                + "conversation's changes every day, and each is collected over a Tor "
+                + "connection of its own, which makes them hard to link. Hard, not "
+                + "impossible: a server watching closely when things arrive could still try."
         ),
         (
             "Your messages are deleted automatically",
-            "After 30 days by default. You can make that shorter."
+            "After 30 days unless you choose otherwise in Security, under Message history — "
+                + "and in any chat with disappearing messages on, as soon as its timer says."
         ),
     ]
 
@@ -58,10 +61,11 @@ struct ProtectionScreen: View {
                 + "is installed. In some places, that alone attracts attention."
         ),
         (
-            "Notifications, if you turn them on",
-            "Apple can see that your phone was pinged, and when — not by whom or about "
-                + "what. Over months, that is a pattern. Notifications are off until you "
-                + "turn them on."
+            "What a notification shows",
+            "Void makes its notifications itself, on your phone; nothing goes through "
+                + "Apple's push service, so Apple's servers see nothing. But a notification "
+                + "shows on your lock screen to anyone holding the phone — choose what it "
+                + "says in Security — and only comes while Void is running."
         ),
         (
             "Someone watching both ends",
@@ -203,6 +207,7 @@ struct ProtectionScreen: View {
 struct DeviceLossScreen: View {
     var onSetUpRecovery: () -> Void
     var onAcceptTheRisk: () -> Void
+    var onRestore: (() -> Void)? = nil
 
     @State private var understood = false
 
@@ -263,6 +268,13 @@ struct DeviceLossScreen: View {
                 .buttonStyle(.bordered)
                 .tint(Theme.accent)
                 .disabled(!understood)
+
+                if let onRestore {
+                    Button("I have a recovery file — restore it", action: onRestore)
+                        .font(.subheadline)
+                        .padding(.top, 4)
+                        .accessibilityIdentifier("restoreRecoveryFileButton")
+                }
             }
         }
         .padding(24)
@@ -278,7 +290,10 @@ struct OnboardingFlow: View {
         case done
     }
 
+    @EnvironmentObject var state: AppState
     @State private var step: Step = .protection
+    @State private var makingRecoveryFile = false
+    @State private var restoring = false
     var onFinished: () -> Void
 
     var body: some View {
@@ -289,8 +304,9 @@ struct OnboardingFlow: View {
                     .transition(.asymmetric(insertion: .opacity, removal: .move(edge: .leading)))
             case .deviceLoss:
                 DeviceLossScreen(
-                    onSetUpRecovery: { step = .done },
-                    onAcceptTheRisk: { step = .done }
+                    onSetUpRecovery: { makingRecoveryFile = true },
+                    onAcceptTheRisk: { step = .done },
+                    onRestore: { restoring = true }
                 )
                 .transition(.move(edge: .trailing))
             case .done:
@@ -298,5 +314,24 @@ struct OnboardingFlow: View {
             }
         }
         .animation(.easeInOut(duration: 0.3), value: step)
+        // FR-REC-01's "set up a recovery method", here and now.
+        .sheet(isPresented: $makingRecoveryFile, onDismiss: { step = .done }) {
+            NavigationStack {
+                RecoveryFileView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { makingRecoveryFile = false }
+                        }
+                    }
+            }
+            .environmentObject(state)
+        }
+        .sheet(isPresented: $restoring) {
+            NavigationStack {
+                RestoreFromFileView { archive, passphrase in
+                    await state.onRestore?(archive, passphrase) ?? "Void isn't ready yet."
+                }
+            }
+        }
     }
 }

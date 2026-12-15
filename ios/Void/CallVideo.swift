@@ -63,7 +63,9 @@ final class CallVideo: NSObject, @unchecked Sendable {
     private var synthetic: SyntheticCamera?
     private var encoder: H264Encoder?
     private let receiver = H264Receiver()
-    private var cameraOn = true
+    // Off until `start` turns it on: a voice call whose other end turned its
+    // camera on gets pictures without this end's camera (D-041).
+    private var cameraOn = false
     private var front = true
     private var forceKeyframe = true
     private var lastCapture: CMTime = .invalid
@@ -752,8 +754,17 @@ final class RemoteVideoUIView: UIView {
 
     required init?(coder: NSCoder) { nil }
 
+    /// Take the picture back if another view borrowed it meanwhile.
+    func reclaimDisplay() {
+        guard display.superlayer !== layer else { return }
+        layer.addSublayer(display)
+        setNeedsLayout()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        // Shown somewhere else now: leave its size to whoever holds it.
+        guard display.superlayer === layer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let sideways = quarterTurns % 2 == 1

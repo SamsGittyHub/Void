@@ -294,6 +294,53 @@ impl QueueStore {
         Ok((head, behind))
     }
 
+    /// Write every waiting record to `w` (D-049): the queue id, then each
+    /// sealed record with its expiry — exactly what this store holds in
+    /// memory and nothing else: no challenges, no rate counters, no wake
+    /// identifiers, no times beyond expiry.
+    pub fn snapshot(&self, w: &mut void_proto::wire::Writer) {
+        let queues: Vec<(&QueueId, &QueueState)> = self
+            .queues
+            .iter()
+            .filter(|(_, q)| !q.records.is_empty())
+            .collect();
+        w.u32(queues.len() as u32);
+        for (id, q) in queues {
+            w.raw(id).u32(q.records.len() as u32);
+            for record in &q.records {
+                w.u64(record.expires_at).raw(&record.sealed);
+            }
+        }
+    }
+
+    /// Read back what [`QueueStore::snapshot`] wrote, dropping what expired
+    /// in between. Replaces nothing already held: call it on a new store.
+    pub fn restore(&mut self, r: &mut void_proto::wire::Reader, now: u64) -> RelayResult<usize> {
+        let bad = |_| RelayError::Malformed;
+        let queues = r.u32().map_err(bad)?;
+        let mut kept = 0;
+        for _ in 0..queues {
+            let id = r.array::<16>().map_err(bad)?;
+            let n = r.u32().map_err(bad)?;
+            if n as usize > self.config.max_records_per_queue {
+                return Err(RelayError::Malformed);
+            }
+            for _ in 0..n {
+                let expires_at = r.u64().map_err(bad)?;
+                let sealed = r.raw(SEALED_RECORD_SIZE).map_err(bad)?.to_vec();
+                if expires_at > now {
+                    self.queues
+                        .entry(id)
+                        .or_default()
+                        .records
+                        .push_back(StoredRecord { sealed, expires_at });
+                    kept += 1;
+                }
+            }
+        }
+        Ok(kept)
+    }
+
     /// How many records are waiting in a queue.
     #[must_use]
     pub fn pending(&self, queue_id: &QueueId) -> usize {

@@ -1851,21 +1851,12 @@ is correct and the honest move is to contribute to Briar.
 it is not a question code can answer. The PRD is right that it deserves a
 written answer before this goes further.
 
-**Retrieval shape, and what a hostile relay can link.** Found while fixing
-D-025, not resolved by it. A client carries every deposit and every retrieval
-over one Tor stream, and a retrieval slot collects *all* of its queues in one
-burst: two frames per session queue, two per intro queue, and two more per
-record collected. So a relay that chose to log could group every queue one
-client retrieves as belonging to one pseudonymous circuit, and could pair the
-circuit that deposits into a queue with the circuit that collects from it —
-which is a contact edge. That is weaker than "a relay cannot link two of your
-queues", which holds for the queue identifiers themselves
-(`the_relay_cannot_link_two_queues_of_one_user`) but not for how they are
-collected. The burst's length also tells a network observer roughly how many
-contacts a client has. The usual remedies — a stream per queue through Arti's
-isolation tokens, spreading retrievals across slots, or separate relays for
-sending and receiving — each cost latency or bandwidth, and choosing between
-them is a threat-model decision this entry records rather than makes.
+**Retrieval shape, and what a hostile relay can link.** Recorded here as
+open until D-048, which closed the part that was identifiers: one connection
+collecting all of a client's queues in a burst, and a conversation keeping one
+queue id for life. What remains open is timing — which lanes are active
+together, a collection soon after a deposit — and counting deposits per
+mailbox to tell cover from real; D-048 says why it stops there.
 
 **Blob timing (D-032).** The same kind of exposure, for files: a relay that
 logs can pair a blob's upload with the deposit of its pointer seconds later,
@@ -1873,3 +1864,388 @@ and a retrieval with the download that follows it. Isolated circuits remove
 the circuit as the link but not the clock. Delaying the pointer, or the
 download, by a random interval would blunt it at the cost of the file arriving
 later; that choice is recorded here rather than made.
+
+---
+
+## D-041 — A call can be left on screen and come back, and a voice call can turn video on
+
+**Asked:** use the rest of the app during a call, and turn video on and off in
+a call.
+
+- **The call screen tucks away.** A button at its top returns to the app; the
+  call carries on, and a bar across the top of every screen shows who, for how
+  long, mute and hang up, and goes back to the call when tapped. In a video
+  call the other person's picture floats over the app in a small window that
+  can be dragged to any corner. An incoming call always comes up full screen.
+- **A voice call can turn video on, one direction at a time** (PROTOCOL.md
+  §13b). Frames carry a control byte in the padding of their audio area —
+  invisible to a client from before it — saying "I can switch", "my next frame
+  is video-call size", and "send me a keyframe". An end whose camera turns on
+  sends the switch on its next frame once the other end has said it can, and
+  is video-sized from the frame after; the other end follows at the same frame
+  because frames go whole and in order. Its picture appears at the other end,
+  which can turn its own camera on the same way. Turning a camera off
+  afterwards leaves the frames video-sized, as in any video call.
+- **Before the camera turns on, the user reads what it costs**: the video
+  call disclosure, from the core, as before a video call.
+
+**What it costs.** From the moment an end turns its camera on, its stream is a
+video call's — about 282 kbit/s against 57 — for the rest of the call, and
+someone watching the connection can see when that happened, as they can tell a
+video call from a voice one (D-033). A call with an older Void stays a voice
+call; the camera button says they need the latest version.
+
+**Enforced by.** In `void-proto`:
+`control_flags_ride_in_the_padding_and_never_cost_audio`,
+`a_receiver_from_before_the_flags_hears_the_audio_and_nothing_else`,
+`a_voice_call_switches_to_video_size_at_one_frame_both_ends_agree_on`. In
+`void-tor`: `a_voice_call_grows_to_video_size_mid_stream_without_losing_a_frame`.
+The two-Simulator test turns a voice call's camera on and checks the picture
+arrives, and leaves and returns to the call screen.
+
+---
+
+## D-042 — Profile pictures travel like files, and are kept like contacts
+
+**Asked:** allow a profile picture.
+
+- **One upload, a reference to every contact.** The picture is squared to 512
+  pixels (about 40 KB), sealed and parked on the relay like any file, and each
+  contact gets `Content::Profile` — the reference — through its ratchet on the
+  ordinary schedule. Removing it sends `Profile(None)`. Nothing appears in a
+  conversation.
+- **Kept as `Kind::Profile` records**, never expired by retention: this user's
+  own, sent again to each contact made later, and each contact's. Their sealed
+  copies are kept by the sweep that removes files no message points at.
+- **Fetched and never deleted from the relay** by whoever fetches it, because
+  one blob serves every contact; the relay expires it with any other blob.
+
+**What it costs.** A contact offline for longer than the relay keeps blobs (a
+week on the development relay) keeps the picture they had until it changes
+again. An older Void drops the message and shows initials. Going back to a
+build from before this would not open a database holding a picture, as with
+`Kind::Group` (D-035).
+
+**Enforced by.** `void-proto` `content::tests::a_profile_picture_or_its_removal_roundtrips`;
+`void-client` `persistence::a_profile_picture_reaches_a_contact_and_survives_a_restart_at_both_ends`;
+the two-Simulator test sets one and waits for it to show at the other end.
+
+---
+
+## D-043 — Notifications while Void runs, voice messages, and the camera
+
+**Asked:** notifications for messages and calls; voice messages; taking a
+photo or video and sending it straight from a chat.
+
+- **Notifications are local.** Void makes them itself from what it has
+  received: a message, an incoming call, a missed call; in the app, a line at
+  the top instead. Nothing goes through Apple and there is no device token, so
+  they come only while Void is running — open, for the half minute iOS allows
+  after leaving it, or for as long as a call keeps it going. Real push needs a
+  relay that can reach Apple's push service and an Apple push key: FR-NOTIF-03's
+  rotating wake identifier is designed and the relay accepts registrations, but
+  nothing sends a push yet. The settings screen says all of this.
+- **What a notification says** is the user's choice, least revealing first, and
+  defaults to the store's own default: only that something arrived
+  (FR-NOTIF-06). The conversation a notification is about is kept with it only
+  when its text already names who it is from. An incoming call rings while Void
+  is open, quiet when the phone is set to silent; the buzz still comes.
+- **Voice messages** are recorded straight to AAC, mono, 32 kbit/s (about
+  240 KB a minute, up to five minutes), and sent as a file. They play from the
+  sealed copy's bytes in memory; nothing is written out in the clear.
+- **The camera** takes a photo or a video. Photos are re-encoded from their
+  pixels like library photos; videos are re-encoded to 960 by 540 at most with
+  their metadata filtered for sharing, which drops location. Videos from the
+  library are now offered too, the same way.
+
+**What it costs.** A notification's text is visible to anyone holding the
+phone and kept by iOS until cleared. A voice message and a video are files: a
+burst on a connection of their own, sized like the file (D-032).
+
+---
+
+## D-044 — A file transfer opens another circuit rather than fail
+
+**Seen:** sending a photo said it couldn't reach the relay. Measured against
+the development relay, circuits to it opened in two to five seconds, except
+the occasional one that waited a whole minute and failed; each transfer tried
+exactly one circuit.
+
+- **A transfer tries up to four fresh circuits**, each given 30 seconds
+  (`ISOLATED_CONNECT_TIMEOUT`, against the messaging circuit's 60), waiting two,
+  four and eight seconds between them.
+- **It carries on from where the last one stopped.** An upload resumes at the
+  first chunk the relay did not acknowledge; a download keeps what it fetched —
+  each chunk authenticated before it was written — cuts off a chunk half
+  written, and fetches the rest. Between them the streams still fetch every
+  chunk, padding included, so the relay learns no more about the size than one
+  stream would.
+- **The app keeps a transfer going** for the half minute iOS allows after the
+  user leaves it.
+
+**Enforced by.** `void-client`
+`attachment::tests::a_transfer_whose_stream_breaks_carries_on_where_it_stopped`;
+`void-ffi` `partial_copy_tests::a_partial_copy_keeps_whole_chunks_and_cuts_a_torn_one`.
+
+---
+
+## D-045 — The primitives are the audited crates now, and Argon2id was wrong
+
+**Found** in the 15 December security review: every primitive in
+`void-crypto` except ML-KEM and ML-DSA was this project's own code — written
+when the build had no network and could take no dependencies — and one of
+them, Argon2id, gave non-standard output. In the first quarter of the first
+pass the reference implementation generates the first block of pseudo-random
+addresses before its loop; this one did not, so blocks 2 to 127 of every
+lane were indexed from an all-zero address block. RFC 9106's single test
+vector uses 32 KiB over four lanes — two-block segments — and could not see
+it. 299 of 300 random parameter sets disagreed with the reference `argon2`.
+Nothing depended on the output: the PIN lock, the duress PIN and export had
+not reached the app, and the database key on a phone comes from the Secure
+Enclave, not a passphrase.
+
+**Decided.** `void-crypto` keeps its functions and loses its implementations:
+
+| Primitive | Now |
+|---|---|
+| SHA-256/512, SHA-3, SHAKE | RustCrypto `sha2`, `sha3`, `shake` |
+| HMAC, HKDF | RustCrypto `hmac`, `hkdf` |
+| BLAKE3 | `blake3`, the BLAKE3 team's crate |
+| ChaCha20-Poly1305, XChaCha20-Poly1305 | RustCrypto `chacha20poly1305` (NCC Group audit, 2020) |
+| X25519, Ed25519 | `x25519-dalek`, `ed25519-dalek` |
+| Argon2id | RustCrypto `argon2` |
+| compare, wipe, entropy | `subtle`, `zeroize`, `getrandom` |
+
+Most of these were already compiled into the app by Arti, at these
+versions. Each is pinned exactly and allowed by name in
+`scripts/check_deps.sh`; BLAKE2b, ChaCha20 and Poly1305 were only ever
+internals and are gone. The two Void-specific behaviours that sat in the old
+code stay in Void's: X25519 refuses an all-zero shared secret, and Ed25519
+verifies cofactorlessly and refuses a non-canonical `s` (`ed25519-dalek`'s
+`verify`, not `verify_strict`), exactly as before.
+
+**Why replace rather than patch.** The Argon2id fix is five lines, and was
+verified on a copy. But the finding was really that a hand-written primitive
+can be wrong in a way its one published vector cannot see; the honest
+remedy is to stop being the only people who have read the code. The
+alternative — keep it, add Wycheproof vectors and continuous fuzzing against
+these same crates — costs more and ends with the same crates as the oracle.
+
+**How the swap was checked.** Before deleting the old code, it (with the
+Argon2id fix) and the new wrappers were run side by side on 846,003 random
+cases: every length of BLAKE3 input from 0 to 5,000 bytes and random ones to
+17,000, in every mode and split anywhere; both AEADs sealing and opening each
+other's output and refusing one-bit tampering; X25519 on random and
+small-order points; Ed25519 keys, signatures and verification of tampered
+signatures, messages and keys, and `s + L`; HMAC and HKDF at every key and
+output length; Argon2id on random parameters with secrets and associated
+data. No case differed. So fingerprints, queue ids, stored-record keys and
+sessions made before the swap are the ones made after it. The modules'
+published vectors still run, now as checks on the wrapping, and Argon2id
+gained the vectors that would have caught the bug: the reference
+implementation's own (64 and 256 MiB) and Void's two parameter sets at full
+size, 64 MiB and 256 MiB.
+
+**Cost.** Fifteen dependencies in the crypto crate instead of two, each a
+review on update; `cargo audit` and `cargo deny` cover them in CI. Argon2id
+at 256 MiB runs on one thread (the crate's `parallel` feature would bring in
+`rayon`), about a second on a recent phone.
+
+**Enforced by.** `scripts/check_deps.sh`; `void-crypto`'s module tests,
+including `argon2::tests::voids_own_parameters_match_the_reference_implementation`.
+
+---
+
+## D-046 — The dependency audit is green again, and Arti is 0.49
+
+**Found** with D-045: `cargo audit` had failed on every push since 24
+November, with thirteen advisories. One reached Void's own post-quantum
+code — `ctutils` 0.4.2 under `ml-dsa`, whose mask generation and `u128`
+comparisons could compile to branches (RUSTSEC-2026-0385) — and the rest
+came through Arti: four in `rustls`, one in `rustls-webpki`, SQLite (through
+`rusqlite`), three in `serde_json`, one in `url`, an AVX-512 bug in
+`curve25519-dalek` 4, and `crypto-bigint` 0.5.
+
+**Decided.** Arti 0.45 → 0.49 (its 1 December release), which moves the
+dalek crates to `curve25519-dalek` 5.1; `ml-kem` 0.3.8 and `ml-dsa` 0.1.3,
+which bring `ctutils` 0.4.9; `rusqlite` pinned at 0.42, the newest
+`tor-dirmgr` accepts and the first whose bundled SQLite is fixed; and
+`cargo update` for the rest. One code change in `void-tor` (a stream's port
+is now `NonZero<u16>`), and an explicit `allow` for `rustls`'s deprecation
+of the `ring` provider — it has no post-quantum key exchange, but that TLS is
+only Tor's link to a relay, and nothing Void sends relies on it for secrecy.
+
+`crypto-bigint` 0.5 remains in `Cargo.lock` as an optional dependency of
+`elliptic-curve` 0.13 under Arti's SSH-key fork, behind a feature nothing
+turns on; it is built into no binary. `.cargo/audit.toml` ignores its
+advisory with that reason, and `cargo deny`, which reads the built graph,
+does not see it at all. What remains are four "unmaintained" warnings, all in
+Arti's tree, which `cargo audit` reports and does not fail on.
+
+**Held back on purpose.** `libc` stays at 0.2.189 (with `mio` 1.2.4,
+`socket2` 0.6.5 and `getrandom` 0.4.3, the newest that accept it): libc 0.2.190
+made `PROC_PIDLISTFDS` macOS-only, and `sysinfo` 0.38 — which Arti 0.49's
+`tor-memquota` requires — then fails to build for iOS. None of the four has an
+advisory at these versions. Lift the hold when Arti moves to a `sysinfo` that
+builds for iOS; CI's iOS job fails if an update brings the newer libc back
+first.
+
+**Keeping it that way.** `.github/dependabot.yml` asks weekly for Cargo
+updates, with Arti's crates grouped so a release arrives as one pull request;
+`.github/workflows/audit.yml` runs `cargo audit` every day against the
+advisory database, so an advisory published between pushes still shows up.
+Arti releases about monthly; each one is read for onion-service changes
+before merging, because calls host onion services on the phone (D-024).
+
+**Enforced by.** CI's audit job; `cargo deny check`.
+
+---
+
+## D-047 — Removing, blocking, the history setting, timers, the PIN and the recovery file reach the app
+
+**Found** in the 15 December review: the core had `revoke_contact`, a
+`RetentionPolicy`, a `DisappearingTimer` on every contact, a `PinVerifier`
+and `void_store::export`, and the app could reach none of them — while its
+onboarding told people they could shorten how long messages are kept. App
+Store guideline 1.2 also asks that people can block whoever bothers them.
+
+**Decided**, each end to end — core, FFI, app:
+
+- **Remove** a contact: their sessions and mailboxes are forgotten, as
+  `revoke_contact` did, and optionally every message with them and the picture
+  they sent. They are not told.
+- **Block**: remove, and keep their fingerprint (`Kind::Blocked`). A handshake
+  from that identity is refused in both directions — through an old invitation
+  of ours they still hold, or theirs opened here (`ClientError::Blocked`).
+  Unblocking is in Security → Blocked.
+- **Message history**: the device-wide setting, shortest first. Shortening it
+  now counts from each message's own time, so anything already older than the
+  new limit goes at once — the border-crossing case the setting exists for was
+  only protected a day later before. Lengthening it never extends a message.
+- **Disappearing messages**, per conversation, for both people: a new content
+  kind, `Timer` (7), carries the timer's code; both ends keep new messages for
+  the shorter of it and the history setting, and each history says who set it.
+  A code a client does not know is ignored, never read as "off". The app
+  re-reads a history when messages expire (`ContactEvent::HistoryChanged`).
+- **A PIN and a duress PIN**: the hashes (Argon2id at the database's own cost)
+  are kept in the encrypted database (`Kind::Pin`), never the PINs. With a PIN
+  set, Void asks for it at launch, after the Face ID that releases the key, and
+  whenever it locks again. The duress PIN goes in the same box: the Enclave key
+  is deleted, then the engine wipes itself (D-017), then leftover files, and
+  Void opens empty. The check runs outside the engine's lock, so messages keep
+  moving during its second.
+- **Locking again**: after five minutes away by default — immediately, a
+  minute, fifteen, an hour or only at launch are the other choices — Void asks
+  for Face ID or the passcode again (or the PIN). Before, it asked only at
+  launch, so anyone handed the phone unlocked could open it.
+- **The recovery file**: identity seeds, contacts, settings and, by choice,
+  messages, sealed under a passphrase with Argon2id at 256 MiB. **No
+  sessions**: a ratchet restored from a file is behind the one still in use and
+  would reuse its keys. A phone restored from it has the same identity, so the
+  same security code and the same verifications; each contact comes back
+  *dormant* — history and name kept, nothing sendable — and is theirs again
+  when either side shares a new invitation. Restoring replaces only a Void
+  nobody has used yet, and a wrong passphrase changes nothing.
+- **Onboarding** says what is true: the relay sees anonymous mailboxes that are
+  hard, not impossible, to link (D-048); notifications are made on the phone,
+  with nothing through Apple; and the history setting exists.
+
+**Not done:** reporting abuse to anyone. There is nobody to report to — Void
+runs no service that could read the report — and the screens do not pretend
+otherwise.
+
+**Enforced by.** `void-client/tests/managing.rs` (blocking both ways,
+removal with and without history, timers set across, history tightened at
+once, PIN hashes surviving a restart, a recovery file restoring identity and
+history and a contact reconnecting).
+
+---
+
+## D-048 — A circuit per mailbox, a mailbox per day, and cover that looks like a deposit
+
+**The problem**, from the "Open" section below and the 15 December review: a
+phone collected every mailbox it reads in one burst over the stream that also
+carried its deposits; each conversation kept one mailbox id for its life; and
+an idle send slot was a `Padding` frame the relay could see was padding. A
+relay that chose to log could group a phone's mailboxes, pair the phone that
+deposits into one with the phone that collects from it, and so draw a contact
+graph of anonymous phones.
+
+**Decided** (protocol v5):
+
+- **A lane per mailbox** (`void_client::lanes`). Each queue the engine reads is
+  collected over a stream of its own, on circuits shared with nothing else —
+  Arti's isolated client, as files already used (D-032) — and polled at random
+  intervals drawn for that lane alone. The deposit stream never collects. A
+  lane runs on its own thread, so a slow circuit never holds the engine; the
+  engine alone decides what a record means and when to acknowledge it (D-037).
+  `Collect` can ask for the next challenge, so a poll after the first is one
+  round trip.
+- **A mailbox per day.** Each direction's mailbox for UTC day `e` derives from
+  the session's queue secret and `e`, so both ends know it and the relay sees a
+  new id every midnight. A record queued before midnight is sealed again for
+  the new day; yesterday's mailbox stays polled an hour past midnight, and
+  tomorrow's the hour before, for clock skew; after an absence every day since
+  each contact's mailboxes were last emptied is collected once, a few days at a
+  time (`Kind::Mailboxes` remembers where each contact got to).
+- **Cover that looks like a deposit.** An idle slot deposits a sealed dummy
+  record into one of four cover mailboxes of the phone's own (from a seed that
+  never leaves it), which it collects back over their lanes. The relay cannot
+  tell, when it arrives, a cover deposit from a real one, and both are
+  collected. The per-mailbox deposit limit went from 600 to 1,200 an hour so
+  that a cover mailbox is never refused for it.
+
+**What it does not do**, and the docs and onboarding now say so: a relay that
+keeps logs can still correlate by *time* — which lanes are busy while one
+phone's app is open, a collection a few seconds after a deposit — and can tell
+cover mailboxes by how many deposits one stream makes into each. Defeating
+that takes mixing delays or many relays, at a cost in speed this does not pay.
+What is gone is the identifiers: one connection's list of mailboxes, and one
+mailbox id followed for months.
+
+**Cost.** More circuits: one per mailbox read — about one per contact, four for
+cover, and briefly a few more after time away or around midnight. Data while
+open is about the same as before for one contact and less for many, since a
+mailbox is now asked one at a time every 2–12 seconds instead of every one of
+them every few seconds: roughly 4 KB a second for the deposit stream, 4 for
+collecting cover back, and under 1 per contact. A message arrives in about
+seven seconds on average instead of three.
+
+**Compatibility.** `void/v5`: a v4 client deposits into the one mailbox a v5
+client never reads, so the two must not make a session. A session from before
+carries on under the new rules once both ends have updated — the day mailboxes
+derive from the secrets it already has — and the relay moved (D-049), so
+nothing was waiting on the old one.
+
+**Enforced by.** `void-client/tests/lanes.rs`: over logged connections, the
+deposit stream carries only deposits and no connection collects more than one
+mailbox; cover is collected back; a contact's mailboxes change daily and days
+missed are caught up; a record sealed before midnight arrives; a contact whose
+clock runs ahead across midnight gets through. 10,000 randomised contact trials
+and 1,000 of both people scanning each other pass under the new collection.
+
+---
+
+## D-049 — The relay runs on Railway, and keeps what it holds across restarts
+
+**Decided** by the owner on 15 December: move the relay off the Mac mini, to
+Railway, built from this repository (`railway.toml`, `deploy/relay/`), with a
+new onion address generated there — the Mac mini's key stays where it is.
+
+- One container runs Tor and `void-relayd`; the relay listens on loopback only
+  and Tor reaches out, so nothing in it accepts a connection from the internet.
+- The onion key, Tor's state and the relay's snapshot are on a Railway volume
+  at `/data`, so the address survives redeploys.
+- `void-relayd --state` writes what it holds — sealed records and finished
+  attachments with their expiry times, nothing else; no challenges, rate
+  counters or wake identifiers — every five seconds when something changed and
+  on SIGTERM, and reads it back at start. Until now a restart lost everything
+  waiting to be collected.
+- One replica: two would each hold half the mailboxes.
+- Only relay changes redeploy it (`watchPatterns`).
+
+**What this does not change.** Whoever runs the relay is still the party
+everyone trusts with the metadata D-048 narrows; Railway, as host, can read
+the container's memory and its volume — sealed records, never content — as the
+Mac mini's owner could. A second relay, run by someone else, is still the
+remedy, and still open.

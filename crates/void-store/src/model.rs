@@ -197,23 +197,11 @@ impl Contact {
 }
 
 fn timer_to_byte(t: DisappearingTimer) -> u8 {
-    match t {
-        DisappearingTimer::Off => 0,
-        DisappearingTimer::OneHour => 1,
-        DisappearingTimer::OneDay => 2,
-        DisappearingTimer::SevenDays => 3,
-        DisappearingTimer::ThirtyDays => 4,
-    }
+    t.to_byte()
 }
 
 fn timer_from_byte(b: u8) -> DisappearingTimer {
-    match b {
-        1 => DisappearingTimer::OneHour,
-        2 => DisappearingTimer::OneDay,
-        3 => DisappearingTimer::SevenDays,
-        4 => DisappearingTimer::ThirtyDays,
-        _ => DisappearingTimer::Off,
-    }
+    DisappearingTimer::from_byte(b).unwrap_or_default()
 }
 
 /// Which way a message went.

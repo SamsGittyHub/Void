@@ -71,7 +71,15 @@ use crate::{ProtoError, Result};
 /// gained the video flag (`crate::attachment`, `crate::video`). A v3 client
 /// would refuse every attachment as malformed and misread every offer, so the
 /// two must fail to handshake rather than appear to talk.
-pub const PROTOCOL_ID: &[u8] = b"void/v4/pqxdh/x25519+mlkem1024/ed25519+mldsa87";
+///
+/// Bumped to `v5` when a conversation's mailbox became one per day and
+/// collection moved to a circuit per mailbox (D-048). A v4 client keeps
+/// depositing into, and reading, the one mailbox a v5 client never touches,
+/// so the two must not be able to make a session that silently loses every
+/// message. A session made before the change carries on under v5's rules on
+/// both ends once both have updated: the day mailboxes derive from the queue
+/// secrets it already has.
+pub const PROTOCOL_ID: &[u8] = b"void/v5/pqxdh/x25519+mlkem1024/ed25519+mldsa87";
 
 /// Domain separator for the prekey signature.
 const PREKEY_SIG_CONTEXT: &[u8] = b"void/v1/prekey-bundle";

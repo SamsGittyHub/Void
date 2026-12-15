@@ -3,27 +3,29 @@
 # reviewed on update … Adding a dependency to the crypto or transport path
 # requires a written justification in the PR."
 #
-# void-crypto used to have zero third-party dependencies, and that emptiness
-# was worth defending mechanically. D-006's migration is the one deliberate,
-# narrow exception: `ml-kem` and `ml-dsa` (RustCrypto, ACVP-track
-# implementations of FIPS 203 / FIPS 204) replaced the clean-room PQC code
-# that could never be validated in this build environment. This check now
-# allows exactly those two names, exactly-version-pinned (`version = "=x.y.z"`,
-# not a range — a range would let a routine `cargo update` silently swap in
-# unreviewed code in the crypto path), and fails on anything else, including
-# a third dependency added without the same review this pair got.
+# void-crypto used to have zero third-party dependencies: the build that wrote
+# it had no network, so every primitive was hand-written. D-006 let in the two
+# post-quantum crates; D-045 replaced the rest of the hand-written primitives
+# with the audited crates in the allow-list below — most of them already
+# compiled into the app by Arti — after a differential run of the old code
+# against the new on random inputs found no difference except the Argon2id
+# bug it fixes. Each is allowed by name and only exactly-version-pinned
+# (`version = "=x.y.z"`, not a range — a range would let a routine
+# `cargo update` silently swap in unreviewed code in the crypto path). Anything
+# else, including a further crate added without the same review, fails.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-ALLOWED_CRYPTO_DEPS='^(ml-kem|ml-dsa)$'
+ALLOWED_CRYPTO_DEPS='^(ml-kem|ml-dsa|sha2|sha3|shake|hmac|hkdf|blake3|chacha20poly1305|argon2|x25519-dalek|ed25519-dalek|subtle|getrandom|zeroize)$'
+REQUIRED_CRYPTO_DEPS='ml-kem ml-dsa sha2 sha3 shake hmac hkdf blake3 chacha20poly1305 argon2 x25519-dalek ed25519-dalek subtle getrandom zeroize'
 
 FAIL=0
-echo "Checking void-crypto's dependency table against the D-006 allow-list…"
+echo "Checking void-crypto's dependency table against the D-006/D-045 allow-list…"
 DEP_LINES=$(awk '/^\[dependencies\]/{f=1;next} /^\[/{f=0} f && NF && $0 !~ /^#/' \
   crates/void-crypto/Cargo.toml || true)
 if [ -z "$DEP_LINES" ]; then
-  echo "FAIL: void-crypto's dependency table is empty — expected ml-kem and ml-dsa."
-  echo "      If D-006's migration was reverted, update this check and its comment too."
+  echo "FAIL: void-crypto's dependency table is empty — expected the D-045 crates."
+  echo "      If D-045's migration was reverted, update this check and its comment too."
   FAIL=1
 else
   SEEN=""
@@ -32,7 +34,7 @@ else
     name=$(echo "$line" | sed -E 's/^"?([A-Za-z0-9_-]+)"?[[:space:]]*=.*/\1/')
     if ! echo "$name" | grep -qE "$ALLOWED_CRYPTO_DEPS"; then
       echo "FAIL: void-crypto gained an unreviewed dependency: $name"
-      echo "      Only ml-kem and ml-dsa are allowed here (D-006). A new one needs the"
+      echo "      Only the D-006/D-045 crates are allowed here. A new one needs the"
       echo "      same written justification (NFR-SEC-07) and an update to this check."
       FAIL=1
       continue
@@ -44,7 +46,7 @@ else
     fi
     SEEN="$SEEN $name"
   done <<< "$DEP_LINES"
-  for want in ml-kem ml-dsa; do
+  for want in $REQUIRED_CRYPTO_DEPS; do
     case " $SEEN " in
       *" $want "*) ;;
       *)
@@ -53,7 +55,7 @@ else
         ;;
     esac
   done
-  [ "$FAIL" -eq 0 ] && echo "  ok — void-crypto depends on exactly ml-kem and ml-dsa, both pinned"
+  [ "$FAIL" -eq 0 ] && echo "  ok — void-crypto depends on exactly the reviewed crates, all pinned"
 fi
 
 echo "Checking that only void-ffi and void-jni permit unsafe code…"

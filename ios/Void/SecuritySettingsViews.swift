@@ -14,7 +14,9 @@
 //  - FR-UI-04: duress setup requires typing a confirmation phrase.
 //  - Every option states its cost, not just its benefit.
 
+import PhotosUI
 import SwiftUI
+import UserNotifications
 
 // MARK: - Notifications (FR-NOTIF-04, FR-UI-06)
 
@@ -116,38 +118,6 @@ enum NotificationDetail: Hashable {
 
 // MARK: - Retention (FR-STOR-04)
 
-enum RetentionPolicy: Hashable, CaseIterable {
-    case oneDay, oneWeek, thirtyDays, oneYear, forever
-
-    /// FR-STOR-04: "with the shortest options presented first". The ordering is
-    /// the requirement, so it lives in the type rather than in a view that
-    /// might get reordered during a redesign.
-    static var ordered: [RetentionPolicy] {
-        [.oneDay, .oneWeek, .thirtyDays, .oneYear, .forever]
-    }
-
-    var label: String {
-        switch self {
-        case .oneDay: return "24 hours"
-        case .oneWeek: return "7 days"
-        case .thirtyDays: return "30 days"
-        case .oneYear: return "1 year"
-        case .forever: return "Keep until I delete them"
-        }
-    }
-
-    var consequence: String {
-        switch self {
-        case .forever:
-            return "Messages stay on this phone until you delete them. If your phone is taken "
-                + "while unlocked, everything is there."
-        default:
-            return "Messages are deleted from this phone automatically. Once deleted they "
-                + "cannot be recovered, by you or by anyone else."
-        }
-    }
-}
-
 struct RetentionSettingsView: View {
     @Binding var policy: RetentionPolicy
 
@@ -176,22 +146,24 @@ struct RetentionSettingsView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(policy == option ? [.isSelected] : [])
+                .accessibilityIdentifier("retention-\(option.code)")
                 }
             } header: {
                 Text("Delete messages after")
             } footer: {
                 Text(
-                    "PRD §7.4.1's reasoning, in the user's words: the strongest protection "
-                        + "against someone forcing you to unlock your phone is not having the "
-                        + "messages on it."
+                    "The strongest protection against someone forcing you to unlock your phone "
+                        + "is not having the messages on it."
                 )
             }
 
             Section {
                 Text(
-                    "Shortening this applies to messages you already have. Lengthening it does "
-                        + "not bring back messages that were already deleted, and does not "
-                        + "extend ones that are already counting down."
+                    "Shortening this applies to messages you already have: any older than the new "
+                        + "limit are deleted straight away. Lengthening it does not bring back "
+                        + "messages that were already deleted, and does not extend ones that are "
+                        + "already counting down. A chat's disappearing-messages timer, if shorter, "
+                        + "still applies."
                 )
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -335,9 +307,19 @@ struct KeyStorageView: View {
 struct SecurityHomeView: View {
     @EnvironmentObject var state: AppState
     @AppStorage(Appearance.storageKey) private var appearance: Appearance = .system
+    @AppStorage(NotificationContent.storageKey) private var notificationContent: NotificationContent = .generic
+    @AppStorage(RelockAfter.storageKey) private var relockAfter: RelockAfter = .default
+    @ObservedObject private var pictures = ProfilePictures.shared
+    @State private var profileItem: PhotosPickerItem?
+    @State private var showingCamera = false
+    @State private var takenPhoto: UIImage?
+
+    private var hasPicture: Bool { pictures.images[state.ownFingerprint] != nil }
 
     var body: some View {
         List {
+            profileSection
+
             Section {
                 VStack(spacing: 14) {
                     VoidMark(size: 64)
@@ -386,6 +368,45 @@ struct SecurityHomeView: View {
 
             Section {
                 NavigationLink {
+                    AppLockSettingsView()
+                } label: {
+                    row(
+                        icon: "lock.fill", tint: Theme.accent, title: "App lock",
+                        detail: state.pinState.hasPin
+                            ? (state.pinState.hasDuressPin ? "PIN and duress PIN" : "PIN")
+                            : relockAfter.label)
+                }
+                .accessibilityIdentifier("appLockRow")
+                NavigationLink {
+                    RetentionSettingsView(
+                        policy: Binding(get: { state.retention }, set: { state.setRetention($0) }))
+                } label: {
+                    row(
+                        icon: "clock.arrow.circlepath", tint: Theme.accent, title: "Message history",
+                        detail: state.retention == .forever
+                            ? "Kept until you delete them" : "Kept for \(state.retention.label)")
+                }
+                .accessibilityIdentifier("messageHistoryRow")
+                NavigationLink {
+                    RecoveryFileView()
+                } label: {
+                    row(icon: "externaldrive.fill", tint: Theme.accent, title: "Recovery file", detail: nil)
+                }
+                .accessibilityIdentifier("recoveryFileRow")
+                NavigationLink {
+                    BlockedContactsView()
+                } label: {
+                    row(
+                        icon: "hand.raised.fill", tint: Theme.warning, title: "Blocked",
+                        detail: state.blockedContacts.isEmpty ? "Nobody" : "\(state.blockedContacts.count)")
+                }
+                .accessibilityIdentifier("blockedRow")
+            } header: {
+                Text("Protections")
+            }
+
+            Section {
+                NavigationLink {
                     ProtectionScreen(onAcknowledge: nil)
                         .navigationTitle("What Void protects")
                         .navigationBarTitleDisplayMode(.inline)
@@ -394,6 +415,17 @@ struct SecurityHomeView: View {
                         icon: "checkmark.shield", tint: Theme.accent,
                         title: "What Void protects, and what it doesn't", detail: nil)
                 }
+            }
+
+            Section {
+                NavigationLink {
+                    LocalNotificationSettings()
+                } label: {
+                    row(
+                        icon: "bell.badge.fill", tint: Theme.accent, title: "Notifications",
+                        detail: notificationContent.label)
+                }
+                .accessibilityIdentifier("notificationSettingsRow")
             }
 
             Section("Appearance") {
@@ -419,6 +451,111 @@ struct SecurityHomeView: View {
             }
         }
         .navigationTitle("Security")
+        .onChange(of: profileItem) { item in
+            guard let item else { return }
+            profileItem = nil
+            Task {
+                guard let data = try? await item.loadTransferable(type: Data.self),
+                    let image = UIImage(data: data)
+                else {
+                    state.lastError = "That photo couldn't be read."
+                    return
+                }
+                state.setProfilePicture(image)
+            }
+        }
+        .fullScreenCover(isPresented: $showingCamera, onDismiss: {
+            if let photo = takenPhoto {
+                takenPhoto = nil
+                state.setProfilePicture(photo)
+            }
+        }) {
+            CameraPicker(allowsVideo: false) { captured in
+                if case .photo(let image) = captured { takenPhoto = image }
+            }
+            .ignoresSafeArea()
+        }
+    }
+
+    /// The photo contacts see next to this user's name (D-042).
+    private var profileSection: some View {
+        Section {
+            HStack(spacing: 16) {
+                Avatar(
+                    name: state.inviteName.isEmpty ? "Me" : state.inviteName,
+                    fingerprint: state.ownFingerprint, size: 64
+                )
+                .overlay {
+                    if state.updatingProfilePicture {
+                        ProgressView()
+                            .tint(.white)
+                            .frame(width: 64, height: 64)
+                            .background(Circle().fill(.black.opacity(0.45)))
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Profile photo")
+                        .font(.headline)
+                    Text(
+                        state.updatingProfilePicture
+                            ? "Sending it to your contacts…"
+                            : hasPicture
+                                ? "Your contacts see this next to your name."
+                                : "Add a photo your contacts see next to your name."
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("profilePhotoStatus")
+                }
+            }
+            .padding(.vertical, 4)
+            PhotosPicker(selection: $profileItem, matching: .images) {
+                Label(hasPicture ? "Choose another photo" : "Choose a photo", systemImage: "photo")
+            }
+            .disabled(state.updatingProfilePicture)
+            .accessibilityIdentifier("chooseProfilePhoto")
+            if CameraPicker.isAvailable {
+                Button {
+                    showingCamera = true
+                } label: {
+                    Label("Take a photo", systemImage: "camera")
+                }
+                .disabled(state.updatingProfilePicture)
+            }
+            if hasPicture {
+                Button(role: .destructive) {
+                    state.removeProfilePicture()
+                } label: {
+                    Label("Remove photo", systemImage: "trash")
+                }
+                .disabled(state.updatingProfilePicture)
+            }
+            #if DEBUG
+                // UI tests cannot drive the photo library; what is under test
+                // is everything after it.
+                if ProcessInfo.processInfo.arguments.contains("-uiTestsAttachmentFixture") {
+                    Button("Use a test photo") {
+                        let size = CGSize(width: 600, height: 600)
+                        let image = UIGraphicsImageRenderer(size: size).image { context in
+                            UIColor.systemTeal.setFill()
+                            context.fill(CGRect(origin: .zero, size: size))
+                            UIColor.white.setFill()
+                            context.cgContext.fillEllipse(in: CGRect(x: 150, y: 150, width: 300, height: 300))
+                        }
+                        state.setProfilePicture(image)
+                    }
+                    .accessibilityIdentifier("useTestProfilePhoto")
+                }
+            #endif
+        } header: {
+            Text("Profile")
+        } footer: {
+            Text(
+                "Your photo goes only to your contacts, encrypted like a message. The relay holds "
+                    + "it sealed for up to a week; a contact who is away longer keeps your old one "
+                    + "until you change it again."
+            )
+        }
     }
 
     private func row(icon: String, tint: Color, title: String, detail: String?) -> some View {
@@ -444,5 +581,74 @@ struct SecurityHomeView: View {
             .split(separator: "-")
             .map { $0.map(String.init).joined(separator: " ") }
             .joined(separator: ", then ")
+    }
+}
+
+// MARK: - Notifications, as they are (FR-NOTIF-06)
+
+/// Whether Void may notify, and what a notification says. These are local
+/// notifications: Void makes them itself, so they can only come while it runs —
+/// and the screen says that plainly rather than letting a user find out by
+/// missing a message.
+struct LocalNotificationSettings: View {
+    @AppStorage(NotificationContent.storageKey) private var content: NotificationContent = .generic
+    @State private var status: UNAuthorizationStatus = .notDetermined
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Notifications", value: statusText)
+                if status == .denied, let settings = URL(string: UIApplication.openSettingsURLString) {
+                    Button("Allow in Settings") { UIApplication.shared.open(settings) }
+                } else if status == .notDetermined {
+                    Button("Allow notifications") {
+                        Task {
+                            _ = try? await UNUserNotificationCenter.current()
+                                .requestAuthorization(options: [.alert, .sound])
+                            await refresh()
+                        }
+                    }
+                }
+            } footer: {
+                Text(
+                    "Void tells you about messages and calls while it is running: open, for about "
+                        + "half a minute after you leave it, and for as long as a call lasts. It has no "
+                        + "server that can wake your phone, so anything sent while Void is closed "
+                        + "arrives when you next open it. Nothing about these goes through Apple."
+                )
+            }
+
+            Section {
+                Picker("What a notification says", selection: $content) {
+                    // Least revealing first, as with retention.
+                    ForEach(NotificationContent.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } header: {
+                Text("What a notification says")
+            } footer: {
+                Text(
+                    "Whatever you pick here is shown to anyone holding your phone, without "
+                        + "unlocking it, and kept by iOS until you clear it."
+                )
+            }
+        }
+        .navigationTitle("Notifications")
+        .task { await refresh() }
+    }
+
+    private var statusText: String {
+        switch status {
+        case .authorized, .provisional, .ephemeral: return "Allowed"
+        case .denied: return "Off in Settings"
+        default: return "Not asked yet"
+        }
+    }
+
+    private func refresh() async {
+        status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
     }
 }

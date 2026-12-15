@@ -195,6 +195,17 @@ final class CallAudio: @unchecked Sendable {
     /// length, would otherwise play through the earpiece, which sounds like no
     /// sound at all.
     func start(speaker: Bool = false) throws {
+        #if DEBUG
+            if Self.headless {
+                lock.withLock {
+                    self.speaker = speaker
+                    running = true
+                }
+                spawn("void-call-send") { [self] in sendLoop() }
+                spawn("void-call-receive") { [self] in receiveLoop() }
+                return
+            }
+        #endif
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
             .playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
@@ -306,6 +317,9 @@ final class CallAudio: @unchecked Sendable {
             // A blocked receive wakes within about a tenth of a second of
             // `close`, and the sender within one frame.
             _ = group.wait(timeout: .now() + 3)
+            #if DEBUG
+                if Self.headless { return }
+            #endif
             engine.inputNode.removeTap(onBus: 0)
             player.stop()
             engine.stop()
@@ -314,6 +328,13 @@ final class CallAudio: @unchecked Sendable {
     }
 
     private var isRunning: Bool { lock.withLock { running } }
+
+    #if DEBUG
+        /// UI tests on a Mac with no microphone: the call sends silence and
+        /// counts what arrives, and never touches the audio hardware, which
+        /// there takes up to a minute to give up on an input that isn't there.
+        static let headless = ProcessInfo.processInfo.arguments.contains("-uiTestsHeadlessAudio")
+    #endif
 
     private func spawn(_ name: String, _ body: @escaping () -> Void) {
         threads.enter()

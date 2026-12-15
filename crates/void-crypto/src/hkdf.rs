@@ -1,24 +1,37 @@
-//! HKDF-SHA-256 (RFC 5869).
+//! HKDF-SHA-256 (RFC 5869), from RustCrypto's `hkdf`.
 //!
 //! This is the KDF for the Double Ratchet chains in `void-proto::ratchet`,
 //! matching the Signal specification. Every call site must supply a distinct,
 //! hardcoded `info` label — see `void-crypto::kdf` for the label registry.
+//!
+//! This project's own HKDF until D-045; now a wrapper over the `hkdf` crate
+//! Arti already builds into the app. The RFC 5869 vectors below still run.
 
 use alloc::vec::Vec;
 
-use crate::hmac::hmac_sha256_parts;
+type Hkdf = hkdf::Hkdf<sha2::Sha256>;
+type HkdfExtract = hkdf::HkdfExtract<sha2::Sha256>;
 
 /// HKDF-Extract: compress input keying material into a fixed-size PRK.
 #[must_use]
 pub fn extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
-    hmac_sha256_parts(salt, &[ikm])
+    extract_parts(salt, &[ikm])
 }
 
 /// HKDF-Extract over several IKM parts. Used by the hybrid handshake, which
 /// concatenates an X25519 shared secret and an ML-KEM shared secret.
+///
+/// An empty salt is passed as RFC 5869's "not provided", which the RFC
+/// defines as a string of zeros the hash's length — the same key HMAC uses
+/// for an empty one, so the two are one and the same PRK.
 #[must_use]
 pub fn extract_parts(salt: &[u8], ikm_parts: &[&[u8]]) -> [u8; 32] {
-    hmac_sha256_parts(salt, ikm_parts)
+    let mut e = HkdfExtract::new(Some(salt));
+    for part in ikm_parts {
+        e.input_ikm(part);
+    }
+    let (prk, _) = e.finalize();
+    prk.into()
 }
 
 /// HKDF-Expand.
@@ -29,23 +42,10 @@ pub fn extract_parts(salt: &[u8], ikm_parts: &[&[u8]]) -> [u8; 32] {
 #[must_use]
 pub fn expand(prk: &[u8; 32], info: &[u8], out_len: usize) -> Vec<u8> {
     assert!(out_len <= 255 * 32, "hkdf: output too long");
-    let mut out = Vec::with_capacity(out_len);
-    let mut t: [u8; 32] = [0u8; 32];
-    let mut counter: u8 = 1;
-    let mut first = true;
-    while out.len() < out_len {
-        let block = if first {
-            first = false;
-            hmac_sha256_parts(prk, &[info, &[counter]])
-        } else {
-            hmac_sha256_parts(prk, &[&t, info, &[counter]])
-        };
-        t = block;
-        let take = core::cmp::min(32, out_len - out.len());
-        out.extend_from_slice(&t[..take]);
-        counter = counter.wrapping_add(1);
-    }
-    crate::zeroize::Zeroize::zeroize(&mut t);
+    let hk = Hkdf::from_prk(prk).expect("a 32-byte PRK is the hash's length");
+    let mut out = alloc::vec![0u8; out_len];
+    hk.expand(info, &mut out)
+        .expect("checked against 255 * HashLen above");
     out
 }
 

@@ -51,6 +51,10 @@ pub const LABEL_WAKE_ID: &[u8] = b"void/v1/push/wake-id";
 pub const LABEL_INVITE: &[u8] = b"void/v1/invite/link";
 /// Short invitation: the queue its encrypted body is parked in on the relay.
 pub const LABEL_INVITE_DROP: &[u8] = b"void/v1/invite/drop";
+/// A conversation's mailbox for one day (D-048), from its queue secret.
+pub const LABEL_QUEUE_EPOCH: &[u8] = b"void/v1/queue/epoch";
+/// One of this device's own cover mailboxes for one day (D-048).
+pub const LABEL_QUEUE_COVER: &[u8] = b"void/v1/queue/cover";
 
 /// Every label defined above, for the uniqueness test and for documentation
 /// generation.
@@ -72,6 +76,8 @@ pub const ALL_LABELS: &[&[u8]] = &[
     LABEL_WAKE_ID,
     LABEL_INVITE,
     LABEL_INVITE_DROP,
+    LABEL_QUEUE_EPOCH,
+    LABEL_QUEUE_COVER,
 ];
 
 /// Combine several input secrets into one key.

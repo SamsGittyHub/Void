@@ -17,11 +17,16 @@ struct ConversationSummary: Identifiable, Equatable {
     /// Set for a group conversation (D-035): who is in it, and whether the
     /// user still is.
     var group: GroupSummary? = nil
+    /// The disappearing-message timer, for a one-to-one conversation (D-047).
+    var timer: DisappearingTimer = .off
+    /// A contact restored from a recovery file who has not reconnected yet:
+    /// nothing can be sent until one of you shares a new invitation (D-047).
+    var needsReconnecting = false
 
     var isGroup: Bool { group != nil }
     /// Whether the composer is open: the contact's code has not changed, or
     /// the user is still in the group.
-    var canSend: Bool { group.map(\.isActive) ?? trust.canSend }
+    var canSend: Bool { group.map(\.isActive) ?? (trust.canSend && !needsReconnecting) }
 }
 
 /// One message in a conversation.

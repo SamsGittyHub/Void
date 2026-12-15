@@ -87,6 +87,11 @@ pub enum VoidStatus {
     /// The user is no longer in that group, or the change is one only the
     /// group's admin can make (D-035).
     NotInGroup = 13,
+    /// The user blocked that person (D-047).
+    Blocked = 14,
+    /// A recovery file did not open: wrong passphrase, or a damaged file
+    /// (D-047). One answer for both, as for every decryption.
+    BadPassphrase = 15,
 }
 
 /// The largest `now` this boundary accepts: 3000-01-01T00:00:00Z, in Unix
@@ -192,7 +197,17 @@ impl VoidEngine {
             return Some(found);
         }
         let guard = self.inner.lock().ok()?;
-        let (attachment, conversation, direction) = guard.attachment(id)?;
+        let Some((attachment, conversation, direction)) = guard.attachment(id) else {
+            // A profile picture (D-042): one upload serves every contact, so
+            // whoever fetches it never deletes it from the relay.
+            let picture = guard.profile_attachment(id)?;
+            drop(guard);
+            self.remember_attachment(&picture, false);
+            return Some(CachedAttachment {
+                attachment: picture,
+                incoming: false,
+            });
+        };
         // "Incoming" here means "delete from the relay once fetched", which a
         // group's file never is: the other members still need it.
         let incoming =
@@ -837,6 +852,10 @@ pub unsafe extern "C" fn void_engine_attach_tor(
                 // What short invitations made here name, and what ones opened
                 // here must name.
                 guard.set_relay(&format!("{onion_address}:{port}"));
+                // Each mailbox is collected over circuits of its own (D-048).
+                guard.set_lane_opener(Some(std::sync::Arc::new(
+                    (*tor).inner.lane_dialer(onion_address, port),
+                )));
                 VoidStatus::Ok
             }
             Err(_) => VoidStatus::Failed,
@@ -970,10 +989,16 @@ pub unsafe extern "C" fn void_engine_cancel_invite(
 ///                                     expired / invalid / never arrived
 ///                         7 = a contact confirmed the session this side sends
 ///                             on: whoever we connected with has us (D-038)
+///                         8 = something the list or the conversation shows
+///                             about a contact changed: they set the
+///                             disappearing-message timer (D-047)
+///                         9 = messages were deleted — expired, or a history
+///                             cleared — so histories on screen should be
+///                             read again (D-047)
 ///   raw(id : 16)          our invitation's id (1, 2) or the fetch id (3–6);
-///                         zero for 7
+///                         zero for 7, 8, 9
 ///   raw(fingerprint : 32) kind 1: the new contact; kind 3: who made the
-///                         invitation; kind 7: the contact; otherwise zero
+///                         invitation; kinds 7, 8: the contact; otherwise zero
 ///   u16 LE(name_len)      || raw(name)      kind 1: the contact's local name;
 ///                                           kind 3: the name the invitation
 ///                                           carried; otherwise empty
@@ -1057,6 +1082,22 @@ fn encode_contact_events(events: &[void_client::engine::ContactEvent]) -> Vec<u8
                 out.push(7u8);
                 out.extend_from_slice(&[0u8; 16]);
                 out.extend_from_slice(contact_fingerprint);
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            ContactEvent::Changed {
+                contact_fingerprint,
+            } => {
+                out.push(8u8);
+                out.extend_from_slice(&[0u8; 16]);
+                out.extend_from_slice(contact_fingerprint);
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            ContactEvent::HistoryChanged => {
+                out.push(9u8);
+                out.extend_from_slice(&[0u8; 16]);
+                out.extend_from_slice(&[0u8; 32]);
                 out.extend_from_slice(&0u16.to_le_bytes());
                 out.extend_from_slice(&0u32.to_le_bytes());
             }
@@ -1481,6 +1522,8 @@ fn client_status(e: void_client::ClientError) -> VoidStatus {
         E::InvalidInvite => VoidStatus::BadArgument,
         E::NotInGroup => VoidStatus::NotInGroup,
         E::GroupTooLarge => VoidStatus::TooLarge,
+        E::Blocked => VoidStatus::Blocked,
+        E::BadPassphrase => VoidStatus::BadPassphrase,
         _ => VoidStatus::Failed,
     }
 }
@@ -1636,7 +1679,11 @@ pub unsafe extern "C" fn void_engine_tick(
 /// The contact list, for the conversation list screen.
 ///
 /// Encoding: repeated `(fingerprint: 32 bytes, trust: u8 — 0 unverified,
-/// 1 verified, 2 key-changed, u16 LE name length, UTF-8 name)`.
+/// 1 verified, 2 key-changed, u16 LE name length, UTF-8 name, u8 timer — the
+/// disappearing-message timer's code, 0 off, 1 an hour, 2 a day, 3 a week,
+/// 4 thirty days — and u8 flags: bit 0 set for a contact restored from a
+/// recovery file who has not reconnected, with whom nothing can be sent yet
+/// (D-047))`.
 ///
 /// # Safety
 /// `engine` must be valid.
@@ -1650,7 +1697,12 @@ pub unsafe extern "C" fn void_engine_contacts(engine: *const VoidEngine) -> Void
             return VoidBytes::empty();
         };
         let mut out = Vec::new();
-        for c in guard.contacts() {
+        let listed = guard
+            .contacts()
+            .into_iter()
+            .map(|c| (c, false))
+            .chain(guard.dormant_contacts().into_iter().map(|c| (c, true)));
+        for (c, dormant) in listed {
             out.extend_from_slice(&c.fingerprint());
             let trust_byte = match c.trust {
                 void_store::model::TrustState::Unverified => 0u8,
@@ -1661,6 +1713,8 @@ pub unsafe extern "C" fn void_engine_contacts(engine: *const VoidEngine) -> Void
             let name_bytes = c.local_name.as_bytes();
             out.extend_from_slice(&(name_bytes.len().min(u16::MAX as usize) as u16).to_le_bytes());
             out.extend_from_slice(&name_bytes[..name_bytes.len().min(u16::MAX as usize)]);
+            out.push(c.timer.to_byte());
+            out.push(u8::from(dormant));
         }
         VoidBytes::from_vec(out)
     })
@@ -1944,6 +1998,452 @@ pub unsafe extern "C" fn void_engine_revoke_contact(
     })
 }
 
+// --- managing contacts and protections (D-047) ---------------------------------
+
+/// Remove a contact (FR-ABUSE-02). Their sessions and mailboxes are
+/// forgotten and they are not told; with `delete_history`, every message with
+/// them and the picture they sent go too.
+///
+/// # Safety
+/// `engine` must be valid. `fingerprint` must be valid for 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_remove_contact(
+    engine: *mut VoidEngine,
+    fingerprint: *const u8,
+    delete_history: bool,
+) -> VoidStatus {
+    if engine.is_null() || fingerprint.is_null() {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let mut fp = [0u8; 32];
+        std::ptr::copy_nonoverlapping(fingerprint, fp.as_mut_ptr(), 32);
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.remove_contact(&fp, delete_history) {
+            Ok(()) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// Block a contact: remove them as [`void_engine_remove_contact`] does, and
+/// refuse every handshake from their identity from now on.
+///
+/// # Safety
+/// `engine` must be valid. `fingerprint` must be valid for 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_block_contact(
+    engine: *mut VoidEngine,
+    fingerprint: *const u8,
+    delete_history: bool,
+    now: u64,
+) -> VoidStatus {
+    if engine.is_null() || fingerprint.is_null() || !plausible_seconds(now) {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let mut fp = [0u8; 32];
+        std::ptr::copy_nonoverlapping(fingerprint, fp.as_mut_ptr(), 32);
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.block_contact(&fp, delete_history, now) {
+            Ok(()) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// Stop blocking someone.
+///
+/// # Safety
+/// `engine` must be valid. `fingerprint` must be valid for 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_unblock_contact(
+    engine: *mut VoidEngine,
+    fingerprint: *const u8,
+) -> VoidStatus {
+    if engine.is_null() || fingerprint.is_null() {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let mut fp = [0u8; 32];
+        std::ptr::copy_nonoverlapping(fingerprint, fp.as_mut_ptr(), 32);
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.unblock_contact(&fp) {
+            Ok(()) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// Everyone the user blocked: repeated `(fingerprint: 32 bytes, u64 LE
+/// blocked_at, u16 LE name length, UTF-8 name)`.
+///
+/// # Safety
+/// `engine` must be valid. Free the result with [`void_free_bytes`].
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_blocked_contacts(engine: *const VoidEngine) -> VoidBytes {
+    if engine.is_null() {
+        return VoidBytes::empty();
+    }
+    guard_bytes(|| {
+        let Ok(guard) = (*engine).inner.lock() else {
+            return VoidBytes::empty();
+        };
+        let mut out = Vec::new();
+        for b in guard.blocked_contacts() {
+            out.extend_from_slice(&b.fingerprint);
+            out.extend_from_slice(&b.blocked_at.to_le_bytes());
+            push_str16(&mut out, &b.name);
+        }
+        VoidBytes::from_vec(out)
+    })
+}
+
+/// How long this phone keeps messages: 1 = a day, 2 = a week, 3 = thirty
+/// days (the default), 4 = a year, 5 = until deleted. Shortening it applies
+/// to messages already here, counted from when each was sent or arrived.
+///
+/// # Safety
+/// `engine` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_set_retention(
+    engine: *mut VoidEngine,
+    code: u8,
+    now: u64,
+) -> VoidStatus {
+    if engine.is_null() || !(1..=5).contains(&code) || !plausible_seconds(now) {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        let policy = void_store::retention::RetentionPolicy::from_byte(code);
+        match guard.set_retention(policy, now) {
+            Ok(_) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// The history setting in force, as [`void_engine_set_retention`]'s codes.
+///
+/// # Safety
+/// `engine` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_retention(engine: *const VoidEngine) -> u8 {
+    if engine.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| match (*engine).inner.lock() {
+        Ok(guard) => guard.retention().to_byte(),
+        Err(_) => 0,
+    }))
+    .unwrap_or(0)
+}
+
+/// Set a conversation's disappearing-message timer for both people in it:
+/// 0 off, 1 an hour, 2 a day, 3 a week, 4 thirty days. The contact is told.
+///
+/// # Safety
+/// `engine` must be valid. `fingerprint` must be valid for 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_set_disappearing_timer(
+    engine: *mut VoidEngine,
+    fingerprint: *const u8,
+    code: u8,
+    now: u64,
+) -> VoidStatus {
+    if engine.is_null() || fingerprint.is_null() || !plausible_seconds(now) {
+        return VoidStatus::BadArgument;
+    }
+    let Some(timer) = void_store::retention::DisappearingTimer::from_byte(code) else {
+        return VoidStatus::BadArgument;
+    };
+    guard(|| {
+        let mut fp = [0u8; 32];
+        std::ptr::copy_nonoverlapping(fingerprint, fp.as_mut_ptr(), 32);
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.set_disappearing_timer(&fp, timer, now) {
+            Ok(()) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// Set the PIN Void asks for when it opens and when it returns, and
+/// optionally a duress PIN (`duress` null with length 0 for none). Only
+/// Argon2id hashes are kept, in the encrypted database. Takes about a second:
+/// call it off the main thread. `Failed` if the two PINs are the same.
+///
+/// # Safety
+/// `engine` must be valid. `unlock` must be valid for `unlock_len` bytes;
+/// `duress` likewise, or null with length zero.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_set_pin(
+    engine: *mut VoidEngine,
+    unlock: *const u8,
+    unlock_len: usize,
+    duress: *const u8,
+    duress_len: usize,
+) -> VoidStatus {
+    if engine.is_null() || unlock_len == 0 {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let Some(unlock) = slice_from(unlock, unlock_len) else {
+            return VoidStatus::BadArgument;
+        };
+        let duress = if duress_len == 0 {
+            None
+        } else {
+            match slice_from(duress, duress_len) {
+                Some(d) => Some(d),
+                None => return VoidStatus::BadArgument,
+            }
+        };
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.set_pin(unlock, duress) {
+            Ok(()) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// Turn the PIN off, and the duress PIN with it.
+///
+/// # Safety
+/// `engine` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_clear_pin(engine: *mut VoidEngine) -> VoidStatus {
+    if engine.is_null() {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.clear_pin() {
+            Ok(()) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// Whether a PIN is set (bit 0) and a duress PIN with it (bit 1). For the
+/// settings screen; the lock screen must look the same either way.
+///
+/// # Safety
+/// `engine` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_pin_state(engine: *const VoidEngine) -> u8 {
+    if engine.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| match (*engine).inner.lock() {
+        Ok(guard) => u8::from(guard.has_pin()) | (u8::from(guard.has_duress_pin()) << 1),
+        Err(_) => 0,
+    }))
+    .unwrap_or(0)
+}
+
+/// Classify a PIN entered at Void's lock screen. With no PIN set the answer
+/// is `Wrong`. Takes the same time — about a second — whatever the PIN is,
+/// and does the work outside the engine's lock, so messages keep moving
+/// while it runs. On `Duress` the platform destroys its vault key and then
+/// calls [`void_engine_duress_destroy`] (D-017).
+///
+/// # Safety
+/// `engine` must be valid. `pin` must be valid for `pin_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_check_pin(
+    engine: *const VoidEngine,
+    pin: *const u8,
+    pin_len: usize,
+) -> VoidPinOutcome {
+    if engine.is_null() {
+        return VoidPinOutcome::Error;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(pin) = slice_from(pin, pin_len) else {
+            return VoidPinOutcome::Error;
+        };
+        let stored = match (*engine).inner.lock() {
+            Ok(guard) => guard.pin_verifier_bytes(),
+            Err(_) => return VoidPinOutcome::Error,
+        };
+        let Some(stored) = stored else {
+            return VoidPinOutcome::Wrong;
+        };
+        let Ok(verifier) = void_store::vault::PinVerifier::decode(&stored) else {
+            return VoidPinOutcome::Error;
+        };
+        match verifier.check(pin) {
+            Ok(void_store::vault::PinOutcome::Unlock) => VoidPinOutcome::Unlock,
+            Ok(void_store::vault::PinOutcome::Duress) => VoidPinOutcome::Duress,
+            Ok(void_store::vault::PinOutcome::Wrong) => VoidPinOutcome::Wrong,
+            Err(_) => VoidPinOutcome::Error,
+        }
+    }))
+    .unwrap_or(VoidPinOutcome::Error)
+}
+
+/// A recovery file: this identity, its contacts and settings, and with
+/// `include_messages` its history, sealed under `passphrase` (Argon2id at
+/// 256 MiB). No session goes in it. The key derivation — a second or two —
+/// runs outside the engine's lock. The platform must show the storage
+/// warning ([`void_text_export_storage_warning`]) before handing the file
+/// to the share sheet.
+///
+/// # Safety
+/// `engine` must be valid. `passphrase` must be valid for `passphrase_len`
+/// bytes. `out` must be a valid output pointer; free it with
+/// [`void_free_bytes`].
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_export(
+    engine: *const VoidEngine,
+    passphrase: *const u8,
+    passphrase_len: usize,
+    include_messages: bool,
+    out: *mut VoidBytes,
+) -> VoidStatus {
+    if engine.is_null() || out.is_null() || passphrase_len == 0 {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        *out = VoidBytes::empty();
+        let Some(passphrase) = slice_from(passphrase, passphrase_len) else {
+            return VoidStatus::BadArgument;
+        };
+        let payload = {
+            let Ok(guard) = (*engine).inner.lock() else {
+                return VoidStatus::Internal;
+            };
+            match guard.export_payload(include_messages) {
+                Ok(p) => p,
+                Err(e) => return client_status(e),
+            }
+        };
+        match void_store::export::create(&payload, passphrase) {
+            Ok(archive) => {
+                *out = VoidBytes::from_vec(archive);
+                VoidStatus::Ok
+            }
+            Err(_) => VoidStatus::Failed,
+        }
+    })
+}
+
+/// Replace a phone's fresh, unused Void with one restored from a recovery
+/// file: the same identity, its contacts waiting to reconnect, its history.
+///
+/// Only over a Void nobody has used: if the database in `data_dir` holds a
+/// contact, a group, a message or an invitation, this refuses (`Failed`) and
+/// changes nothing. The caller frees its own engine for that directory first.
+/// `BadPassphrase` for a wrong passphrase or a damaged file. Arguments as for
+/// [`void_engine_open`].
+///
+/// # Safety
+/// As [`void_engine_open`]; `archive` and `passphrase` must be valid for
+/// their lengths.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_import(
+    data_dir: *const c_char,
+    kek: *const u8,
+    backing: VoidVaultBacking,
+    archive: *const u8,
+    archive_len: usize,
+    passphrase: *const u8,
+    passphrase_len: usize,
+    now_ms: u64,
+    out: *mut *mut VoidEngine,
+) -> VoidStatus {
+    if data_dir.is_null() || kek.is_null() || out.is_null() || passphrase_len == 0 {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let (Some(archive), Some(passphrase)) = (
+            slice_from(archive, archive_len),
+            slice_from(passphrase, passphrase_len),
+        ) else {
+            return VoidStatus::BadArgument;
+        };
+        let Ok(dir) = CStr::from_ptr(data_dir).to_str() else {
+            return VoidStatus::BadArgument;
+        };
+        let dir = std::path::Path::new(dir);
+        if create_private_dir(dir).is_err() {
+            return VoidStatus::Failed;
+        }
+        let mut key = [0u8; 32];
+        std::ptr::copy_nonoverlapping(kek, key.as_mut_ptr(), 32);
+        let vault = void_store::vault::PlatformVault::new(key, backing.to_store());
+        void_crypto::Zeroize::zeroize(&mut key);
+
+        let path = dir.join(DATABASE_FILE);
+        let existing = void_store::db::FileBackend::new(&path);
+        if void_store::db::Backend::exists(&existing) {
+            // Only a fresh Void may be replaced.
+            let Ok(db) = void_store::db::Database::open(existing, &vault) else {
+                return VoidStatus::Failed;
+            };
+            let unused = [
+                void_store::db::Kind::Contact,
+                void_store::db::Kind::Message,
+                void_store::db::Kind::Group,
+                void_store::db::Kind::Invite,
+            ]
+            .iter()
+            .all(|k| db.list(*k).map(|r| r.is_empty()).unwrap_or(false));
+            drop(db);
+            if !unused {
+                return VoidStatus::Failed;
+            }
+        }
+        // Open the file before touching the old database: a wrong passphrase
+        // must leave the fresh Void as it was.
+        if void_store::export::open(archive, passphrase).is_err() {
+            return VoidStatus::BadPassphrase;
+        }
+        if path.exists() && std::fs::remove_file(&path).is_err() {
+            return VoidStatus::Failed;
+        }
+        let backend = void_store::db::FileBackend::new(&path);
+        let Ok(db) =
+            void_store::db::Database::create(backend, &vault, void_crypto::argon2::Params::DEFAULT)
+        else {
+            return VoidStatus::Failed;
+        };
+        let engine = match Engine::import_archive(
+            archive,
+            passphrase,
+            Box::new(db),
+            Box::new(void_client::transport::NullTransport::new()),
+            SecurityMode::Enforcing,
+            now_ms,
+        ) {
+            Ok(engine) => engine,
+            Err(e) => return client_status(e),
+        };
+        let attachments = dir.join(ATTACHMENTS_DIR);
+        if create_private_dir(&attachments).is_err() {
+            return VoidStatus::Failed;
+        }
+        *out = Box::into_raw(Box::new(VoidEngine::new(engine, Some(attachments))));
+        VoidStatus::Ok
+    })
+}
+
 // --- identity and verification ----------------------------------------------
 
 /// The local identity fingerprint, rendered as proquint words (FR-ID-03).
@@ -2138,7 +2638,7 @@ pub extern "C" fn void_record_size() -> usize {
 pub extern "C" fn void_protocol_id() -> *const c_char {
     // A static, NUL-terminated string checked at compile time. Nothing is
     // allocated and there is nothing for the caller to free.
-    const ID: &CStr = c"void/v4/pqxdh/x25519+mlkem1024/ed25519+mldsa87";
+    const ID: &CStr = c"void/v5/pqxdh/x25519+mlkem1024/ed25519+mldsa87";
     // A literal, because a static C string needs its NUL; checked against the
     // core's constant at compile time, so this copy cannot drift the way
     // PROTOCOL.md's and `PROTOCOL_VERSION` had.
@@ -2540,19 +3040,64 @@ pub unsafe extern "C" fn void_attachment_upload(
         if !handle.has_whole_copy() {
             return VoidStatus::Failed;
         }
-        match (*tor).inner.open_isolated(address, port) {
-            Ok(mut stream) => upload_attachment(&mut stream, &handle),
-            Err(_) => VoidStatus::Offline,
-        }
+        let mut first = true;
+        on_fresh_circuits(&(*tor).inner, address, port, &handle.progress, |stream| {
+            // The first stream starts from nothing: a run before this one, if
+            // there was one, may have parked anything or nothing. After that,
+            // everything the relay acknowledged on a broken stream is parked.
+            let start = if first { 0 } else { handle.progress.done() };
+            first = false;
+            upload_attachment(stream, &handle, start)
+        })
     })
 }
 
-/// The body of [`void_attachment_upload`], over any stream to the relay.
+/// How many circuits one transfer opens before it reports `Offline`.
+const TRANSFER_CIRCUITS: u32 = 4;
+
+/// Run a transfer over a fresh isolated circuit, and when the circuit cannot
+/// be opened or breaks partway — `run` returns `Offline` — over another, a
+/// few times, waiting a little longer each time.
+///
+/// A circuit to an onion service sometimes takes far longer to open than it
+/// should, and a long transfer can lose its circuit to a network change. One
+/// such circuit used to fail the whole transfer with "couldn't reach the
+/// relay"; now it costs a few seconds. `run` is told nothing about which
+/// attempt this is: it carries on from wherever the transfer got to.
+fn on_fresh_circuits(
+    tor: &void_tor::TorHandle,
+    address: &str,
+    port: u16,
+    progress: &void_client::attachment::Progress,
+    mut run: impl FnMut(&mut void_tor::IsolatedStream) -> VoidStatus,
+) -> VoidStatus {
+    let mut status = VoidStatus::Offline;
+    for attempt in 0..TRANSFER_CIRCUITS {
+        if progress.is_cancelled() {
+            return VoidStatus::Cancelled;
+        }
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(1 << attempt));
+        }
+        status = match tor.open_isolated(address, port) {
+            Ok(mut stream) => run(&mut stream),
+            Err(_) => VoidStatus::Offline,
+        };
+        if status != VoidStatus::Offline {
+            return status;
+        }
+    }
+    status
+}
+
+/// The body of [`void_attachment_upload`], over any stream to the relay,
+/// from chunk `start` on.
 fn upload_attachment<S: std::io::Read + std::io::Write>(
     stream: &mut S,
     handle: &VoidAttachment,
+    start: u32,
 ) -> VoidStatus {
-    use std::io::Read;
+    use std::io::{Read, Seek};
     use void_proto::attachment::{seal_chunk, SEALED_CHUNK_LEN};
     let Ok(file) = std::fs::File::open(handle.sealed_copy()) else {
         return VoidStatus::Failed;
@@ -2561,10 +3106,17 @@ fn upload_attachment<S: std::io::Read + std::io::Write>(
     let a = &handle.attachment;
     let blob = a.blob_id();
     let data = a.data_chunks();
-    let result = void_client::attachment::upload(
+    if start > 0 && start < data {
+        let offset = u64::from(start) * SEALED_CHUNK_LEN as u64;
+        if local.seek(std::io::SeekFrom::Start(offset)).is_err() {
+            return VoidStatus::Failed;
+        }
+    }
+    let result = void_client::attachment::upload_from(
         stream,
         &a.token,
         a.chunks,
+        start,
         |index| {
             if index < data {
                 let mut sealed = vec![0u8; SEALED_CHUNK_LEN];
@@ -2586,6 +3138,147 @@ fn upload_attachment<S: std::io::Read + std::io::Write>(
         Ok(()) => VoidStatus::Ok,
         Err(e) => transfer_status(e),
     }
+}
+
+/// This engine's own fingerprint, 32 bytes, into `out` — how the platform
+/// tells its own profile picture from a contact's.
+///
+/// # Safety
+/// `engine` must be valid, `out` 32 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_own_fingerprint(
+    engine: *const VoidEngine,
+    out: *mut u8,
+) -> VoidStatus {
+    if engine.is_null() || out.is_null() {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let Ok(guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        let fp = guard.fingerprint();
+        std::ptr::copy_nonoverlapping(fp.as_ptr(), out, 32);
+        VoidStatus::Ok
+    })
+}
+
+/// Set this user's profile picture (D-042) — an attachment already prepared
+/// and uploaded, as for any file — or remove it with a null `handle`, and send
+/// the change to every contact that can be messaged. Not a message: nothing
+/// appears in any conversation.
+///
+/// # Safety
+/// `engine` must be valid; `handle` valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_set_profile_picture(
+    engine: *mut VoidEngine,
+    handle: *const VoidAttachment,
+    now: u64,
+) -> VoidStatus {
+    if engine.is_null() {
+        return VoidStatus::BadArgument;
+    }
+    if !plausible_seconds(now) {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let picture = if handle.is_null() {
+            None
+        } else {
+            let handle = retain(handle);
+            (*engine).remember_attachment(&handle.attachment, false);
+            Some(handle.attachment.clone())
+        };
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.set_profile_picture(picture, now) {
+            Ok(()) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// Send this user's profile picture, if there is one, to one contact — one
+/// just made, who has not had it.
+///
+/// # Safety
+/// `engine` must be valid, `fingerprint` 32 readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_send_profile_picture(
+    engine: *mut VoidEngine,
+    fingerprint: *const u8,
+    now: u64,
+) -> VoidStatus {
+    if engine.is_null() || fingerprint.is_null() || !plausible_seconds(now) {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let mut fp = [0u8; 32];
+        std::ptr::copy_nonoverlapping(fingerprint, fp.as_mut_ptr(), 32);
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match guard.send_profile_picture_to(&fp, now) {
+            Ok(()) => VoidStatus::Ok,
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// Every profile picture this device knows, as entries of 49 bytes: whose it
+/// is (32 — this user's own under its own fingerprint), the attachment id to
+/// open, fetch and read it by (16), and 1 if this device already holds its
+/// sealed copy, else 0.
+///
+/// # Safety
+/// `engine` must be valid. Free the result with [`void_free_bytes`].
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_profile_pictures(engine: *const VoidEngine) -> VoidBytes {
+    if engine.is_null() {
+        return VoidBytes::empty();
+    }
+    guard_bytes(|| {
+        let pictures = {
+            let Ok(guard) = (*engine).inner.lock() else {
+                return VoidBytes::empty();
+            };
+            guard.profile_pictures()
+        };
+        let dir = (*engine).attachments.clone();
+        let mut out = Vec::with_capacity(pictures.len() * 49);
+        for (owner, picture) in pictures {
+            let id = picture.blob_id();
+            let expected =
+                u64::from(picture.data_chunks()) * void_proto::attachment::SEALED_CHUNK_LEN as u64;
+            let here = dir.as_ref().is_some_and(|d| {
+                std::fs::metadata(sealed_copy_path(d, &id)).is_ok_and(|m| m.len() == expected)
+            });
+            out.extend_from_slice(&owner);
+            out.extend_from_slice(&id);
+            out.push(u8::from(here));
+        }
+        VoidBytes::from_vec(out)
+    })
+}
+
+/// Contacts whose profile picture changed since this was last called, 32
+/// bytes of fingerprint each. Ask after a tick that received anything.
+///
+/// # Safety
+/// `engine` must be valid. Free the result with [`void_free_bytes`].
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_take_profile_changes(engine: *mut VoidEngine) -> VoidBytes {
+    if engine.is_null() {
+        return VoidBytes::empty();
+    }
+    guard_bytes(|| {
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidBytes::empty();
+        };
+        VoidBytes::from_vec(guard.take_profile_changes().concat())
+    })
 }
 
 /// Send an uploaded attachment to a contact: the pointer goes through the
@@ -2694,10 +3387,9 @@ pub unsafe extern "C" fn void_attachment_download(
         if handle.has_whole_copy() {
             return VoidStatus::Ok;
         }
-        match (*tor).inner.open_isolated(address, port) {
-            Ok(mut stream) => download_attachment(&mut stream, &handle),
-            Err(_) => VoidStatus::Offline,
-        }
+        on_fresh_circuits(&(*tor).inner, address, port, &handle.progress, |stream| {
+            download_attachment(stream, &handle)
+        })
     })
 }
 
@@ -2714,15 +3406,23 @@ fn download_attachment<S: std::io::Read + std::io::Write>(
     let a = &handle.attachment;
     let blob = a.blob_id();
     let partial = partial_copy_path(&handle.dir, &blob);
-    let Ok(file) = std::fs::File::create(&partial) else {
-        return VoidStatus::Failed;
+    let data = a.data_chunks();
+    // Carry on from what an earlier stream wrote — every chunk in the partial
+    // copy authenticated before it was written, and a chunk half written when
+    // that stream broke is cut off here. Past the file's own chunks, what is
+    // left is padding, fetched only so the relay sees the whole blob go; carry
+    // on from wherever the last stream got to in it.
+    let (file, start) = match resume_partial(&partial, data) {
+        Some((file, kept)) if kept >= data => (file, handle.progress.done().clamp(data, a.chunks)),
+        Some((file, kept)) => (file, kept),
+        None => return VoidStatus::Failed,
     };
     let mut output = std::io::BufWriter::new(file);
-    let data = a.data_chunks();
-    let result = void_client::attachment::download(
+    let result = void_client::attachment::download_from(
         stream,
         &a.token,
         a.chunks,
+        start,
         |index, sealed| {
             if index >= data {
                 // Padding: fetched only so the relay cannot tell where the
@@ -2746,7 +3446,12 @@ fn download_attachment<S: std::io::Read + std::io::Write>(
     });
     drop(output);
     if let Err(e) = finished {
-        let _ = std::fs::remove_file(&partial);
+        // A broken stream keeps what it fetched, for the next one to carry
+        // on from. Anything else — a chunk that did not authenticate, a blob
+        // the relay no longer has — starts again from nothing next time.
+        if e != void_client::ClientError::TorUnavailable {
+            let _ = std::fs::remove_file(&partial);
+        }
         return transfer_status(e);
     }
     if std::fs::rename(&partial, handle.sealed_copy()).is_err() {
@@ -2758,6 +3463,57 @@ fn download_attachment<S: std::io::Read + std::io::Write>(
         let _ = void_client::attachment::delete(stream, &a.token);
     }
     VoidStatus::Ok
+}
+
+/// Open a download's partial copy to append to, keeping only whole chunks of
+/// it, and say how many it holds — none, for a download starting afresh.
+fn resume_partial(path: &std::path::Path, data_chunks: u32) -> Option<(std::fs::File, u32)> {
+    use void_proto::attachment::SEALED_CHUNK_LEN;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()?;
+    let len = file.metadata().ok()?.len();
+    let whole = (len / SEALED_CHUNK_LEN as u64).min(u64::from(data_chunks));
+    let kept = whole * SEALED_CHUNK_LEN as u64;
+    if kept != len {
+        file.set_len(kept).ok()?;
+    }
+    Some((file, whole as u32))
+}
+
+#[cfg(test)]
+mod partial_copy_tests {
+    use super::resume_partial;
+    use void_proto::attachment::SEALED_CHUNK_LEN;
+
+    #[test]
+    fn a_partial_copy_keeps_whole_chunks_and_cuts_a_torn_one() {
+        let dir = std::env::temp_dir().join(format!("void-partial-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.part");
+        let _ = std::fs::remove_file(&path);
+
+        // Nothing yet: a fresh start.
+        let (_, kept) = resume_partial(&path, 10).unwrap();
+        assert_eq!(kept, 0);
+
+        // Three whole chunks and part of a fourth, as a broken stream leaves it.
+        std::fs::write(&path, vec![7u8; 3 * SEALED_CHUNK_LEN + 100]).unwrap();
+        let (_, kept) = resume_partial(&path, 10).unwrap();
+        assert_eq!(kept, 3);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            3 * SEALED_CHUNK_LEN as u64
+        );
+
+        // Never more than the file's own chunks, whatever is on disk.
+        std::fs::write(&path, vec![7u8; 12 * SEALED_CHUNK_LEN]).unwrap();
+        let (_, kept) = resume_partial(&path, 10).unwrap();
+        assert_eq!(kept, 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Open the attachment `id` from this device's sealed copy, into memory.
@@ -2953,7 +3709,6 @@ const MAX_WAITING_VIDEO_UNITS: usize = 30;
 /// off" — cross between the threads as atomics, never as a lock one of them
 /// could be holding while it waits two seconds for a frame.
 pub struct VoidCallMedia {
-    mode: void_proto::call::MediaMode,
     sending: Mutex<(void_tor::call::MediaWriter, void_proto::call::MediaSealer)>,
     receiving: Mutex<Receiving>,
     outgoing_video: Mutex<void_proto::video::Packetizer>,
@@ -2965,6 +3720,18 @@ pub struct VoidCallMedia {
     /// The other end says its camera is off.
     peer_camera_off: std::sync::atomic::AtomicBool,
     closed: std::sync::atomic::AtomicBool,
+    /// The other end's frames say it can take a switch to video mid-call
+    /// (D-041). Learned from the first frame it sends; a client from before
+    /// switching never says so, and is never switched on.
+    peer_can_switch: std::sync::atomic::AtomicBool,
+    /// The platform asked to start sending video on a voice call, and this
+    /// end has not yet sent the frame that says so.
+    switch_requested: std::sync::atomic::AtomicBool,
+    /// This end's frames are video-call size: a video call, or a voice call
+    /// whose camera this end turned on.
+    sends_video: std::sync::atomic::AtomicBool,
+    /// The other end's frames are video-call size.
+    receives_video: std::sync::atomic::AtomicBool,
 }
 
 impl VoidCallMedia {
@@ -2980,7 +3747,6 @@ impl VoidCallMedia {
         let (sealer, opener) =
             void_proto::call::MediaStream::with_mode(secret, role, call_id, mode).split();
         VoidCallMedia {
-            mode,
             sending: Mutex::new((writer, sealer)),
             receiving: Mutex::new((reader, opener, void_proto::video::Depacketizer::new())),
             outgoing_video: Mutex::new(void_proto::video::Packetizer::new()),
@@ -2989,11 +3755,18 @@ impl VoidCallMedia {
             peer_wants_keyframe: std::sync::atomic::AtomicBool::new(false),
             peer_camera_off: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
+            peer_can_switch: std::sync::atomic::AtomicBool::new(false),
+            switch_requested: std::sync::atomic::AtomicBool::new(false),
+            sends_video: std::sync::atomic::AtomicBool::new(video),
+            receives_video: std::sync::atomic::AtomicBool::new(video),
         }
     }
 
-    fn is_video(&self) -> bool {
-        self.mode == void_proto::call::MediaMode::Video
+    /// Whether this end's video lane is open, or about to be: units pushed
+    /// now go out once the switch frame has.
+    fn takes_video(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.sends_video.load(SeqCst) || self.switch_requested.load(SeqCst)
     }
 
     fn is_closed(&self) -> bool {
@@ -3299,9 +4072,12 @@ pub unsafe extern "C" fn void_call_media_send(
             return VoidStatus::Internal;
         };
         let (writer, sealer) = &mut *sending;
+        use std::sync::atomic::Ordering::SeqCst;
+        use void_proto::call::{control, MediaMode};
+        let sending_video = sealer.mode() == MediaMode::Video;
         // In a video call every frame carries the next slice of the video
         // lane, data or not, so the frame is one size either way.
-        let slice = if media.is_video() {
+        let slice = if sending_video {
             let Ok(mut lane) = media.outgoing_video.lock() else {
                 return VoidStatus::Internal;
             };
@@ -3314,15 +4090,41 @@ pub unsafe extern "C" fn void_call_media_send(
         } else {
             Vec::new()
         };
-        let Ok(frame) = sealer.seal_av(frame_audio, &slice) else {
+        // D-041: every frame says this end can switch, and — while its own
+        // direction has no slices to say it in — that it is waiting for a
+        // keyframe of the other end's video.
+        let mut flags = control::CAN_SWITCH;
+        if !sending_video
+            && media.receives_video.load(SeqCst)
+            && media.awaiting_keyframe.load(SeqCst)
+        {
+            flags |= control::WANTS_KEYFRAME;
+        }
+        let switching = !sending_video
+            && media.switch_requested.load(SeqCst)
+            && media.peer_can_switch.load(SeqCst);
+        if switching {
+            flags |= control::SWITCH_TO_VIDEO;
+        }
+        let Ok((frame, carried)) = sealer.seal_frame(frame_audio, &slice, flags) else {
             return VoidStatus::BadArgument;
         };
         match writer.send_frame(&frame) {
-            Ok(true) => VoidStatus::Ok,
+            Ok(true) => {
+                // The frame that says "video size from now on" is on its way,
+                // so from the next frame on, it is.
+                if switching && carried {
+                    sealer.set_mode(MediaMode::Video);
+                    writer.set_mode(MediaMode::Video);
+                    media.sends_video.store(true, SeqCst);
+                    media.switch_requested.store(false, SeqCst);
+                }
+                VoidStatus::Ok
+            }
             Ok(false) => {
                 // Dropped: the circuit is backed up. If it carried video, the
                 // rest of that unit is worthless to the other end.
-                if media.is_video() {
+                if sending_video {
                     if let Ok(mut lane) = media.outgoing_video.lock() {
                         lane.note_dropped(&slice);
                     }
@@ -3365,8 +4167,22 @@ pub unsafe extern "C" fn void_call_media_recv(
         match reader.recv_frame(&media.closed) {
             Ok(Some(frame)) => match opener.open_av(&frame) {
                 Ok(opened) => {
-                    if media.is_video() {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    use void_proto::call::{control, MediaMode};
+                    if opened.control & control::CAN_SWITCH != 0 {
+                        media.peer_can_switch.store(true, SeqCst);
+                    }
+                    if opened.control & control::WANTS_KEYFRAME != 0 {
+                        media.peer_wants_keyframe.store(true, SeqCst);
+                    }
+                    if opener.mode() == MediaMode::Video {
                         accept_video(&media, depacketizer, opened.seq, &opened.video);
+                    } else if opened.control & control::SWITCH_TO_VIDEO != 0 {
+                        // Their last audio-size frame: read video-size ones
+                        // from the next on, as they now send.
+                        opener.set_mode(MediaMode::Video);
+                        reader.set_mode(MediaMode::Video);
+                        media.receives_video.store(true, SeqCst);
                     }
                     if opened.audio.is_empty() {
                         VoidMediaRecv::Silence
@@ -3451,7 +4267,7 @@ pub unsafe extern "C" fn void_call_video_push(
     }
     guard(|| {
         let media = retain(media);
-        if !media.is_video() || rotation > 3 {
+        if !media.takes_video() || rotation > 3 {
             return VoidStatus::BadArgument;
         }
         if media.is_closed() {
@@ -3529,7 +4345,7 @@ pub unsafe extern "C" fn void_call_video_needs_keyframe(media: *const VoidCallMe
     }
     catch_unwind(AssertUnwindSafe(|| {
         let media = retain(media);
-        if !media.is_video() {
+        if !media.takes_video() {
             return false;
         }
         let asked = media
@@ -3576,6 +4392,91 @@ pub unsafe extern "C" fn void_call_video_peer_camera_off(media: *const VoidCallM
     catch_unwind(AssertUnwindSafe(|| {
         retain(media)
             .peer_camera_off
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }))
+    .unwrap_or(false)
+}
+
+/// Whether the other end can take a switch to video in the middle of a voice
+/// call (D-041). Unknown — false — until its first frame arrives; always false
+/// for a client from before switching, whose calls stay voice calls.
+///
+/// # Safety
+/// `media` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_call_media_peer_can_switch(media: *const VoidCallMedia) -> bool {
+    if media.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        retain(media)
+            .peer_can_switch
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }))
+    .unwrap_or(false)
+}
+
+/// Start sending video on a voice call (D-041): from the next frame with room
+/// to say so, this end's frames are video-call size, and the video entry
+/// points take units. `Ok` once that is under way, or at once in a video
+/// call; `Failed` if the other end cannot take the switch. There is no way
+/// back for the call: turning the camera off afterwards keeps the frames the
+/// size they are, as in any video call.
+///
+/// # Safety
+/// `media` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_call_video_start_sending(media: *const VoidCallMedia) -> VoidStatus {
+    if media.is_null() {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let media = retain(media);
+        if media.is_closed() {
+            return VoidStatus::Offline;
+        }
+        if media.sends_video.load(SeqCst) {
+            return VoidStatus::Ok;
+        }
+        if !media.peer_can_switch.load(SeqCst) {
+            return VoidStatus::Failed;
+        }
+        media.switch_requested.store(true, SeqCst);
+        VoidStatus::Ok
+    })
+}
+
+/// Whether this end sends video-call-size frames.
+///
+/// # Safety
+/// `media` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_call_media_sends_video(media: *const VoidCallMedia) -> bool {
+    if media.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        retain(media)
+            .sends_video
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }))
+    .unwrap_or(false)
+}
+
+/// Whether the other end sends video-call-size frames — whose camera may
+/// still be off; [`void_call_video_peer_camera_off`] says.
+///
+/// # Safety
+/// `media` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_call_media_receives_video(media: *const VoidCallMedia) -> bool {
+    if media.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        retain(media)
+            .receives_video
             .load(std::sync::atomic::Ordering::SeqCst)
     }))
     .unwrap_or(false)
@@ -4910,7 +5811,7 @@ mod tests {
             let mut id = [0u8; 16];
             void_attachment_id(sending, id.as_mut_ptr());
             let mut up = relay_stream(&relay);
-            assert_eq!(upload_attachment(&mut up, &*sending), VoidStatus::Ok);
+            assert_eq!(upload_attachment(&mut up, &*sending, 0), VoidStatus::Ok);
             let (mut done, mut total) = (0u32, 0u32);
             void_attachment_progress(sending, &mut done, &mut total);
             assert_eq!(done, total);

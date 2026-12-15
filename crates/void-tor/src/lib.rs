@@ -85,6 +85,15 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// fails, and the app's backoff tries again.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long [`TorHandle::open_isolated`] waits for its circuit.
+///
+/// Shorter than [`CONNECT_TIMEOUT`] because a transfer's caller opens another
+/// when this one gives up, and that is usually the quicker way through:
+/// measured against the development relay, circuits opened in two to five
+/// seconds, except the occasional one that sat for the whole minute and then
+/// failed. Thirty seconds is still several times what a healthy circuit takes.
+pub const ISOLATED_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Everything that can go wrong bootstrapping or using Tor.
 ///
 /// Deliberately coarse in the same spirit as [`void_client::ClientError`]: the
@@ -142,6 +151,15 @@ impl TorHandle {
         // once, before anything touches TLS, removes the ambiguity instead
         // of hoping the right feature wins. `install_default` only errors if
         // a provider is already installed, which is fine to ignore here.
+        //
+        // rustls 0.23.49 marks `ring`'s provider deprecated because it has no
+        // post-quantum key exchange. That TLS is only Tor's link layer to a
+        // relay; nothing Void sends depends on it for secrecy — every message,
+        // file and call is end-to-end encrypted with ML-KEM in the mix before
+        // it reaches Tor, and the circuits inside run Tor's own handshakes.
+        // The alternative, aws-lc-rs, means a C/assembly build with CMake for
+        // three Apple targets and Android, which this build does not take on.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -205,7 +223,11 @@ impl TorHandle {
         let data_stream = self
             .runtime
             .block_on(async move {
-                tokio::time::timeout(CONNECT_TIMEOUT, client.connect((target.as_str(), port))).await
+                tokio::time::timeout(
+                    ISOLATED_CONNECT_TIMEOUT,
+                    client.connect((target.as_str(), port)),
+                )
+                .await
             })
             .map_err(|_| TorError::Connect(String::from("timed out opening a circuit")))?
             .map_err(|e| TorError::Connect(e.to_string()))?;
@@ -215,6 +237,58 @@ impl TorHandle {
                 inner: data_stream,
             },
         })
+    }
+}
+
+impl TorHandle {
+    /// What opens each of an engine's lanes (D-048): a stream to the relay
+    /// over circuits of its own, built by an isolated client — Arti's own
+    /// stream isolation, the same one [`TorHandle::open_isolated`] uses for a
+    /// file — so no two lanes, and no lane and the deposit stream, ever share
+    /// a circuit the relay could link them by.
+    #[must_use]
+    pub fn lane_dialer(&self, onion_address: &str, port: u16) -> LaneDialer {
+        LaneDialer {
+            client: Arc::clone(&self.client),
+            runtime: self.runtime.handle().clone(),
+            onion_address: onion_address.to_string(),
+            port,
+        }
+    }
+}
+
+/// Opens lanes' streams (D-048). See [`TorHandle::lane_dialer`]. Must not
+/// outlive the [`TorHandle`] it came from, which runs its circuits.
+pub struct LaneDialer {
+    client: Arc<TorClient<PreferredRuntime>>,
+    runtime: tokio::runtime::Handle,
+    onion_address: String,
+    port: u16,
+}
+
+impl void_client::lanes::LaneOpener for LaneDialer {
+    fn open(&self) -> void_client::ClientResult<Box<dyn void_client::transport::Transport>> {
+        let client = Arc::new(self.client.isolated_client());
+        let target = self.onion_address.clone();
+        let port = self.port;
+        let stream = self
+            .runtime
+            .block_on(async move {
+                tokio::time::timeout(
+                    ISOLATED_CONNECT_TIMEOUT,
+                    client.connect((target.as_str(), port)),
+                )
+                .await
+            })
+            .map_err(|_| void_client::ClientError::TorUnavailable)?
+            .map_err(|_| void_client::ClientError::TorUnavailable)?;
+        Ok(Box::new(TorTransport::from_stream(
+            BlockingCircuit {
+                handle: self.runtime.clone(),
+                inner: stream,
+            },
+            &self.onion_address,
+        )))
     }
 }
 

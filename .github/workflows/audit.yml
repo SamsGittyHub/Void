@@ -1,0 +1,26 @@
+name: Advisories
+
+# D-046: CI's audit job only runs when something is pushed. An advisory
+# published against a dependency between pushes would go unseen, so this runs
+# the same check every day against the current advisory database. A failure
+# here means: update the crate, or — if it truly cannot reach Void — record
+# why in deny.toml and .cargo/audit.toml, as for the two already there.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit and cargo deny (daily)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit cargo-deny --locked
+      - run: cargo audit
+      - run: cargo deny check advisories

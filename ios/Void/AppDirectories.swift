@@ -55,6 +55,18 @@ enum AppDirectories {
             "void-call-\(UUID().uuidString)", isDirectory: true)
     }
 
+    /// After the duress PIN (D-017): the key and the database are already
+    /// gone; this removes what is left that could say Void was used — sealed
+    /// files whose keys went with the database, and anything opened to view.
+    /// Tor's state is kept: it says nothing about the user.
+    static func eraseAfterDuress() {
+        if let data = try? database() {
+            try? FileManager.default.removeItem(at: data)
+        }
+        TempFiles.removeAll()
+        UserDefaults.standard.removeObject(forKey: RelockAfter.storageKey)
+    }
+
     private static func excludedFromBackup(_ url: URL) throws -> URL {
         // Owner-only, and set again on every launch for a directory an earlier
         // build made 0755, `createDirectory`'s default. Arti refuses a state

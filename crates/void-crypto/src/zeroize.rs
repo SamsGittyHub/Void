@@ -5,14 +5,16 @@
 //!
 //! ## What this can and cannot promise
 //!
-//! The `zeroize` crate normally uses `write_volatile` to stop the optimizer
-//! eliding a write to memory that is about to be freed. Void's core is
-//! `#![forbid(unsafe_code)]` (NFR-SEC-02), so this module uses a safe
-//! construction instead: overwrite, then pass a reference through
-//! `black_box`, which is an optimization barrier the compiler must not see
-//! through.
+//! The wiping itself is the `zeroize` crate's: volatile writes followed by a
+//! compiler fence, so the optimizer cannot elide a write to memory that is
+//! about to be freed (D-045). Void's own crates are still
+//! `#![forbid(unsafe_code)]` (NFR-SEC-02); the `unsafe` that volatile writes
+//! need lives in that widely reviewed dependency, not here. Until D-045 this
+//! module overwrote and then passed the buffer through `black_box`, which is
+//! a weaker barrier. The trait below stays Void's own, so the types it covers
+//! are exactly the ones the protocol uses.
 //!
-//! What neither approach can promise, and what FR-ID-02a requires us to state
+//! What no approach can promise, and what FR-ID-02a requires us to state
 //! plainly: this does not reach copies the allocator, the scheduler, or the OS
 //! made elsewhere — register spills, swap, or a core dump. Zeroization narrows
 //! the window in which key material is recoverable from a live process. It does
@@ -21,7 +23,6 @@
 //! on this file.
 
 use alloc::vec::Vec;
-use core::hint::black_box;
 use core::ops::{Deref, DerefMut};
 
 /// Types whose memory can be wiped.
@@ -32,19 +33,14 @@ pub trait Zeroize {
 
 impl Zeroize for [u8] {
     fn zeroize(&mut self) {
-        for b in self.iter_mut() {
-            *b = 0;
-        }
-        // Optimization barrier: the compiler cannot prove the zeroed buffer is
-        // unobserved, so it cannot delete the loop above.
-        let _ = black_box(&*self);
+        ::zeroize::Zeroize::zeroize(self);
     }
 }
 
 impl Zeroize for Vec<u8> {
     fn zeroize(&mut self) {
-        self.as_mut_slice().zeroize();
-        self.clear();
+        // Wipes the whole allocation, spare capacity included, and empties it.
+        ::zeroize::Zeroize::zeroize(self);
     }
 }
 
@@ -56,15 +52,13 @@ impl<const N: usize> Zeroize for [u8; N] {
 
 impl Zeroize for u32 {
     fn zeroize(&mut self) {
-        *self = 0;
-        let _ = black_box(&*self);
+        ::zeroize::Zeroize::zeroize(self);
     }
 }
 
 impl Zeroize for u64 {
     fn zeroize(&mut self) {
-        *self = 0;
-        let _ = black_box(&*self);
+        ::zeroize::Zeroize::zeroize(self);
     }
 }
 

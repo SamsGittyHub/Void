@@ -29,15 +29,21 @@
 //  `autoDownloadLimit` are fetched as soon as their pointer arrives; larger
 //  ones wait for a tap.
 //
+//  ## Locking (D-047)
+//
+//  Void locks again after the time away the user chose (`RelockAfter`),
+//  asking for Face ID or the passcode — or, with a PIN set, the PIN, at launch
+//  too. The duress PIN is typed into the same box: `KeyVault.destroy`, then
+//  `VoidCore.duressDestroy`, then an empty Void (D-017).
+//
 //  ## What this does not yet do
 //
-//  - There is no lock screen, so the duress PIN (`KeyVault.destroy` followed
-//    by `VoidCore.duressDestroy`) is not reachable from the interface yet.
 //  - Ticks run only while the app is in the foreground, plus the half
 //    minute or so iOS grants after leaving it; iOS suspends it otherwise
 //    (see D-015 on what that means for cover traffic).
 
 import Foundation
+import LocalAuthentication
 import SwiftUI
 import UIKit
 
@@ -143,6 +149,25 @@ final class AppState: ObservableObject {
     /// What the call has carried, refreshed every second while it runs.
     @Published private(set) var callStats = CallStats()
     @Published private(set) var videoStats = CallVideo.VideoStats()
+    /// This end's stream is video-sized: a video call, or a voice call whose
+    /// camera was turned on (D-041).
+    @Published private(set) var sendingVideo = false
+    /// The other end's stream is video-sized.
+    @Published private(set) var receivingVideo = false
+    /// Whether the camera button can be offered: a video call, or a voice
+    /// call whose other end can take a switch to video.
+    @Published private(set) var canTurnOnVideo = false
+    /// The call screen is tucked away so the rest of the app can be used; a
+    /// bar at the top brings it back.
+    @Published var isCallMinimized = false
+    /// The user tapped the camera on a voice call: say what it costs first.
+    @Published var askingToTurnOnVideo = false
+    /// This user's fingerprint, under which their own profile picture is kept.
+    @Published private(set) var ownFingerprint = Data()
+    /// The user's own picture is being sealed and uploaded (D-042).
+    @Published private(set) var updatingProfilePicture = false
+    /// Which tab is showing — so a notification can bring the chats forward.
+    @Published var selectedTab: MainTab = .chats
 
     /// Files still being sealed or uploaded, by contact — not in the engine's
     /// history until their pointer is sent.
@@ -200,6 +225,10 @@ final class AppState: ObservableObject {
 
     private var callHost: CallHost?
     private var callAudio: CallAudio?
+    private var callMedia: CallMedia?
+    /// Where the receiving thread finds the call's pictures, which a voice
+    /// call gets only once someone turns a camera on.
+    private let videoSlot = VideoSlot()
     private var statsTask: Task<Void, Never>?
     /// Uploads in flight, by placeholder id, so one can be cancelled or retried.
     private var uploads: [String: UploadJob] = [:]
@@ -241,6 +270,10 @@ final class AppState: ObservableObject {
         }
         // Anything opened for viewing last time and not cleaned up.
         TempFiles.removeAll()
+        Notifier.shared.onOpenConversation = { [weak self] id in self?.openFromNotification(id) }
+        if let pending = Notifier.shared.takePendingConversation() {
+            chatToOpen = pending
+        }
         Task { await loadStoredState() }
         connectTor()
         startTicking()
@@ -273,6 +306,13 @@ final class AppState: ObservableObject {
             protectionAcknowledged = true
         }
         inviteName = stored.3
+        loadProfilePictures()
+        await loadRetention()
+        await loadPinState()
+        await refreshBlocked()
+        // A PIN is asked for at launch too, after the Face ID that released
+        // the key.
+        if pinState.hasPin && locksAtAll { isLocked = true }
     }
 
     func finishOnboarding() {
@@ -299,6 +339,7 @@ final class AppState: ObservableObject {
             let outcome = core.tick(nowMs: Clock.nowMs)
             let contactEvents = core.takeContactEvents()
             let callEvents = core.takeCallEvents()
+            let profileChanges = core.takeProfileChanges()
 
             var changed = Set<Data>()
             var groups: [GroupSummary]?
@@ -352,7 +393,7 @@ final class AppState: ObservableObject {
             // Nothing happened and nothing is being watched: no need to
             // wake the interface four times a second.
             if case .waiting = outcome, contactEvents.isEmpty, callEvents.isEmpty, changed.isEmpty,
-                watched.ids.isEmpty, connection == nil
+                watched.ids.isEmpty, connection == nil, profileChanges.isEmpty
             {
                 return
             }
@@ -365,7 +406,8 @@ final class AppState: ObservableObject {
                 histories: histories,
                 inviteUploads: uploads,
                 connection: connection,
-                readyHeard: readyHeard
+                readyHeard: readyHeard,
+                profileChanges: profileChanges
             )
             Task { @MainActor in self?.apply(update) }
         }
@@ -381,6 +423,7 @@ final class AppState: ObservableObject {
         let inviteUploads: [Data: Int?]
         let connection: (fingerprint: Data, remaining: Int, heard: Bool)?
         let readyHeard: [Data: Bool]
+        let profileChanges: [Data]
     }
 
     private func apply(_ update: TickUpdate) {
@@ -408,6 +451,12 @@ final class AppState: ObservableObject {
                 }
             }
             sortConversations()
+            for message in messages {
+                announce(message)
+            }
+        }
+        if !update.profileChanges.isEmpty {
+            loadProfilePictures()
         }
         for (id, remaining) in update.inviteUploads where shownInvite?.id == id {
             shownInvite?.uploadRemaining = remaining
@@ -444,7 +493,9 @@ final class AppState: ObservableObject {
                 trust: mismatched.contains(contact.fingerprint) ? .keyChanged : contact.trust,
                 lastMessage: last?.preview ?? existing?.lastMessage ?? "",
                 unread: existing?.unread ?? 0,
-                lastActivity: last?.timestamp ?? existing?.lastActivity
+                lastActivity: last?.timestamp ?? existing?.lastActivity,
+                timer: contact.timer,
+                needsReconnecting: contact.needsReconnecting
             )
         }
         let rooms = groups.map { group in
@@ -537,6 +588,27 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// A message arrived: say so, unless the user is already looking at it.
+    /// In the app, a line at the top; outside it — Void still running, in the
+    /// half minute iOS allows after leaving or during a call — a notification
+    /// saying as much as the user chose (`NotificationContent`).
+    private func announce(_ message: VoidCore.ReceivedMessage) {
+        let from = name(of: message.fingerprint)
+        if UIApplication.shared.applicationState == .active {
+            guard message.fingerprint != visibleConversation else { return }
+            let body = message.text.isEmpty ? "Sent you something" : String(message.text.prefix(80))
+            show(notice: "\(from): \(body)")
+        } else {
+            Notifier.shared.message(from: from, conversation: message.fingerprint, text: message.text)
+        }
+    }
+
+    /// The user tapped a notification: bring that conversation forward.
+    private func openFromNotification(_ id: Data) {
+        selectedTab = .chats
+        chatToOpen = id
+    }
+
     private func show(notice text: String) {
         notice = text
         noticeTask?.cancel()
@@ -600,6 +672,7 @@ final class AppState: ObservableObject {
         if attached {
             torStatus = .connected
             reconnectDelay = 5
+            loadProfilePictures()
         } else {
             torStatus = .failed
             scheduleReconnect()
@@ -651,6 +724,7 @@ final class AppState: ObservableObject {
     func becameActive() {
         endBackgroundTask()
         let away = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        if backgroundedAt != nil { relockIfDue(away: away) }
         backgroundedAt = nil
         reconnectDelay = 5
         reconnectTask?.cancel()
@@ -903,6 +977,38 @@ final class AppState: ObservableObject {
             }
         case .confirmed(let fingerprint):
             confirmConnection(fingerprint)
+            // A contact just made has not had this user's picture.
+            Task { _ = await worker.run { $0.sendProfilePicture(to: fingerprint, now: Clock.nowSeconds) } }
+        case .changed(let fingerprint):
+            Task {
+                await refreshContacts()
+                await reloadHistory(fingerprint)
+            }
+        case .historyChanged:
+            Task { await reloadAllHistories() }
+        }
+    }
+
+    /// Read one conversation's history again from the engine.
+    private func reloadHistory(_ fingerprint: Data) async {
+        let history = await worker.run { $0.messages(with: fingerprint) }
+        applyHistory(history, for: fingerprint)
+    }
+
+    /// Read every loaded history again — after messages expired or a
+    /// history was cleared, so nothing deleted stays on screen.
+    private func reloadAllHistories() async {
+        let ids = Array(messagesByFingerprint.keys)
+        let histories = await worker.run { core -> [Data: [StoredMessage]] in
+            var out: [Data: [StoredMessage]] = [:]
+            for id in ids { out[id] = core.messages(with: id) }
+            return out
+        }
+        for (id, history) in histories {
+            applyHistory(history, for: id)
+            if history.isEmpty, let index = conversations.firstIndex(where: { $0.id == id }) {
+                conversations[index].lastMessage = ""
+            }
         }
     }
 
@@ -1026,9 +1132,13 @@ final class AppState: ObservableObject {
         }
         updatePlaceholder(job) { $0.transfer = TransferProgress(direction: .upload, fraction: 0) }
         watchProgress()
+        let background = BackgroundWork.begin("app.void.attachment-upload")
         CoreThread.detach(name: "app.void.attachment-upload", qos: .userInitiated) { [weak self] in
             let uploaded = Result { try transfer.upload(tor: tor) }
-            Task { @MainActor in self?.uploaded(uploaded, job: job) }
+            Task { @MainActor in
+                BackgroundWork.end(background)
+                self?.uploaded(uploaded, job: job)
+            }
         }
     }
 
@@ -1106,9 +1216,13 @@ final class AppState: ObservableObject {
             }
             downloadHandles[id] = transfer
             watchProgress()
+            let background = BackgroundWork.begin("app.void.attachment-download")
             CoreThread.detach(name: "app.void.attachment-download", qos: .userInitiated) { [weak self] in
                 let fetched = Result { try transfer.download(tor: tor) }
-                Task { @MainActor in self?.downloaded(fetched, id: id, from: fingerprint) }
+                Task { @MainActor in
+                    BackgroundWork.end(background)
+                    self?.downloaded(fetched, id: id, from: fingerprint)
+                }
             }
         }
     }
@@ -1176,7 +1290,8 @@ final class AppState: ObservableObject {
     private static func transferFailure(_ error: Error, upload: Bool) -> String {
         switch error as? VoidError {
         case .offline?:
-            return "Couldn't reach the relay. Try again in a moment."
+            // The core already tried several fresh circuits before saying so.
+            return "Couldn't reach the relay after several tries. Check your connection, then tap Retry."
         case .expired?:
             return "The relay no longer has this file. Ask them to send it again."
         case .cancelled?:
@@ -1207,6 +1322,119 @@ final class AppState: ObservableObject {
                 let written = (try? core.exportAttachment(id: attachment.id, to: url)) != nil
                 continuation.resume(returning: written ? url : nil)
             }
+        }
+    }
+
+    // MARK: Profile pictures (D-042)
+
+    /// Picture fetches in flight, by attachment id.
+    private var profileFetches: Set<Data> = []
+
+    /// Show every profile picture this phone knows, fetching any that is not
+    /// here yet.
+    func loadProfilePictures() {
+        Task {
+            let (me, pictures) = await worker.run { core in (core.ownFingerprint, core.profilePictures) }
+            ownFingerprint = me
+            ProfilePictures.shared.keepOnly(Set(pictures.map(\.owner)))
+            for picture in pictures {
+                if picture.isLocal {
+                    showProfilePicture(picture)
+                } else {
+                    fetchProfilePicture(picture)
+                }
+            }
+        }
+    }
+
+    private func showProfilePicture(_ picture: VoidCore.ProfilePicture) {
+        guard ProfilePictures.shared.id(for: picture.owner) != picture.id else { return }
+        let core = worker.core
+        CoreThread.detach(name: "app.void.profile-read", qos: .utility) {
+            let image = core.readAttachment(id: picture.id)
+                .flatMap(UIImage.init(data:))
+                .map { $0.preparingThumbnail(of: CGSize(width: 320, height: 320)) ?? $0 }
+            Task { @MainActor in
+                ProfilePictures.shared.set(image, id: image == nil ? nil : picture.id, for: picture.owner)
+            }
+        }
+    }
+
+    private func fetchProfilePicture(_ picture: VoidCore.ProfilePicture) {
+        guard let tor, !profileFetches.contains(picture.id) else { return }
+        profileFetches.insert(picture.id)
+        Task {
+            guard let transfer = await worker.run({ $0.openAttachment(id: picture.id) }) else {
+                profileFetches.remove(picture.id)
+                return
+            }
+            CoreThread.detach(name: "app.void.profile-fetch", qos: .utility) { [weak self] in
+                let fetched = (try? transfer.download(tor: tor)) != nil
+                Task { @MainActor in
+                    self?.profileFetches.remove(picture.id)
+                    if fetched {
+                        self?.showProfilePicture(
+                            VoidCore.ProfilePicture(owner: picture.owner, id: picture.id, isLocal: true))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Make `image` this user's picture: square it, seal it, park it on the
+    /// relay, and send every contact the reference.
+    func setProfilePicture(_ image: UIImage) {
+        guard let tor else {
+            lastError = "Void isn't connected yet. Try again once it is."
+            return
+        }
+        guard let file = OutgoingMedia.prepareProfilePicture(image) else {
+            lastError = "That photo couldn't be used."
+            return
+        }
+        updatingProfilePicture = true
+        let core = worker.core
+        CoreThread.detach(name: "app.void.profile-upload", qos: .userInitiated) { [weak self] in
+            let result = Result { () -> AttachmentTransfer in
+                defer { try? FileManager.default.removeItem(at: file.url) }
+                let transfer = try core.prepareAttachment(
+                    fileAt: file.url, name: file.name, mime: file.mime, width: file.width,
+                    height: file.height, caption: "")
+                try transfer.upload(tor: tor)
+                return transfer
+            }
+            Task { @MainActor in self?.profilePictureUploaded(result) }
+        }
+    }
+
+    private func profilePictureUploaded(_ result: Result<AttachmentTransfer, Error>) {
+        switch result {
+        case .failure(let error):
+            updatingProfilePicture = false
+            lastError = Self.transferFailure(error, upload: true)
+        case .success(let transfer):
+            Task {
+                do {
+                    try await worker.attempt { try $0.setProfilePicture(transfer, now: Clock.nowSeconds) }
+                } catch {
+                    lastError = error.localizedDescription
+                }
+                updatingProfilePicture = false
+                loadProfilePictures()
+            }
+        }
+    }
+
+    /// Stop showing a picture, here and to every contact.
+    func removeProfilePicture() {
+        Task {
+            do {
+                try await worker.attempt { try $0.setProfilePicture(nil, now: Clock.nowSeconds) }
+                ProfilePictures.shared.set(nil, id: nil, for: ownFingerprint)
+            } catch {
+                lastError = error.localizedDescription
+            }
+            loadProfilePictures()
         }
     }
 
@@ -1280,6 +1508,225 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: Removing and blocking (D-047)
+
+    /// Remove a contact, and with `deleteHistory` everything said with them.
+    /// They are not told.
+    func removeContact(_ fingerprint: Data, deleteHistory: Bool) {
+        manageContact(fingerprint, deleteHistory: deleteHistory) { core in
+            try core.removeContact(fingerprint, deleteHistory: deleteHistory)
+        }
+    }
+
+    /// Remove a contact and refuse any connection from them from now on.
+    func blockContact(_ fingerprint: Data, deleteHistory: Bool) {
+        manageContact(fingerprint, deleteHistory: deleteHistory) { core in
+            try core.blockContact(fingerprint, deleteHistory: deleteHistory, now: Clock.nowSeconds)
+        }
+        Task { await refreshBlocked() }
+    }
+
+    private func manageContact(
+        _ fingerprint: Data, deleteHistory: Bool, _ change: @escaping @Sendable (VoidCore) throws -> Void
+    ) {
+        Task {
+            do {
+                let contacts = try await worker.attempt { core -> [VoidCore.ContactSummary] in
+                    try change(core)
+                    return core.contacts
+                }
+                if deleteHistory {
+                    messagesByFingerprint[fingerprint] = nil
+                }
+                if chatToOpen == fingerprint { chatToOpen = nil }
+                applyContacts(contacts)
+                ProfilePictures.shared.set(nil, id: nil, for: fingerprint)
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+    }
+
+    @Published private(set) var blockedContacts: [VoidCore.BlockedContact] = []
+
+    func refreshBlocked() async {
+        blockedContacts = await worker.run { $0.blockedContacts }
+    }
+
+    func unblock(_ fingerprint: Data) {
+        Task {
+            do {
+                try await worker.attempt { try $0.unblockContact(fingerprint) }
+                await refreshBlocked()
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: Disappearing messages and history (D-047)
+
+    func setDisappearingTimer(_ timer: DisappearingTimer, for fingerprint: Data) {
+        Task {
+            do {
+                let contacts = try await worker.attempt { core -> [VoidCore.ContactSummary] in
+                    try core.setDisappearingTimer(timer, for: fingerprint, now: Clock.nowSeconds)
+                    return core.contacts
+                }
+                applyContacts(contacts)
+                await reloadHistory(fingerprint)
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+    }
+
+    @Published private(set) var retention: RetentionPolicy = .thirtyDays
+
+    func loadRetention() async {
+        retention = await worker.run { $0.retention }
+    }
+
+    func setRetention(_ policy: RetentionPolicy) {
+        retention = policy
+        Task {
+            do {
+                try await worker.attempt { try $0.setRetention(policy, now: Clock.nowSeconds) }
+                await reloadAllHistories()
+            } catch {
+                lastError = error.localizedDescription
+                await loadRetention()
+            }
+        }
+    }
+
+    // MARK: Locking (D-047)
+
+    /// Whether the lock screen covers everything.
+    @Published private(set) var isLocked = false
+    /// What the app does after the duress PIN: start again, empty.
+    var onDuress: (() -> Void)?
+    /// Restores a recovery file over this fresh Void (`AppStateBox.restore`).
+    var onRestore: ((Data, String) async -> String?)?
+
+    /// Stop ticking and let everything queued on the core finish, before
+    /// this engine is let go.
+    func shutDown() async {
+        tickTimer?.cancel()
+        tickTimer = nil
+        reconnectTask?.cancel()
+        _ = await worker.run { _ in true }
+    }
+
+    private var locksAtAll: Bool {
+        !ProcessInfo.processInfo.arguments.contains("-uiTestsNoLock")
+    }
+
+    private func relockIfDue(away: TimeInterval) {
+        guard locksAtAll, !isLocked else { return }
+        let raw = UserDefaults.standard.object(forKey: RelockAfter.storageKey) as? Int
+        let setting = raw.flatMap(RelockAfter.init(rawValue:)) ?? .default
+        guard setting.locks(after: away) else { return }
+        // Face ID needs the phone to have a passcode; a PIN does not.
+        if pinState.hasPin || deviceCanAuthenticate() {
+            isLocked = true
+        }
+    }
+
+    /// Face ID, Touch ID or the passcode, for a Void with no PIN.
+    func unlockWithDevice() async {
+        guard isLocked, !pinState.hasPin else { return }
+        guard deviceCanAuthenticate() else {
+            isLocked = false
+            return
+        }
+        let context = LAContext()
+        let ok = (try? await context.evaluatePolicy(
+            .deviceOwnerAuthentication, localizedReason: "Unlock Void")) ?? false
+        if ok { isLocked = false }
+    }
+
+    /// A PIN typed at the lock screen. `true` if Void unlocked — or, for the
+    /// duress PIN, was destroyed and is starting again empty, which looks the
+    /// same from outside: the lock screen goes away.
+    func enterPin(_ pin: String) async -> Bool {
+        switch await checkPin(pin) {
+        case .unlock:
+            isLocked = false
+            return true
+        case .duress:
+            // D-017: the key first — what makes it irreversible — then what
+            // the process holds.
+            KeyVault.destroy()
+            _ = try? await worker.attempt { try $0.duressDestroy() }
+            AppDirectories.eraseAfterDuress()
+            onDuress?()
+            return true
+        case .wrong:
+            return false
+        }
+    }
+
+    // MARK: The app PIN and the duress PIN (D-047)
+
+    @Published private(set) var pinState = VoidCore.PinState(hasPin: false, hasDuressPin: false)
+
+    func loadPinState() async {
+        pinState = await worker.run { $0.pinState }
+    }
+
+    /// Set the PIN, keeping or replacing the duress PIN. Returns whether it
+    /// worked; the two PINs must differ.
+    func setPin(_ pin: String, duress: String?) async -> Bool {
+        do {
+            try await worker.attempt { try $0.setPin(pin, duress: duress) }
+            await loadPinState()
+            return true
+        } catch {
+            lastError = "The duress PIN must be different from your PIN."
+            return false
+        }
+    }
+
+    func clearPin() {
+        Task {
+            _ = try? await worker.attempt { try $0.clearPin() }
+            await loadPinState()
+        }
+    }
+
+    /// Check a PIN typed at the lock screen. Off the core thread: it takes a
+    /// second, and messages keep moving meanwhile.
+    func checkPin(_ pin: String) async -> VoidCore.PinCheck {
+        let core = worker.core
+        return await Task.detached(priority: .userInitiated) { core.checkPin(pin) }.value
+    }
+
+    // MARK: The recovery file (D-047)
+
+    /// Seal a recovery file under `passphrase` and write it to a temporary
+    /// file for the share sheet; the caller deletes it when the sheet closes.
+    func makeRecoveryFile(passphrase: String, includeMessages: Bool) async -> URL? {
+        let core = worker.core
+        let result = await Task.detached(priority: .userInitiated) {
+            Result { try core.exportRecoveryFile(passphrase: passphrase, includeMessages: includeMessages) }
+        }.value
+        switch result {
+        case .success(let data):
+            let url = TempFiles.path(named: "Void recovery file.void")
+            do {
+                try data.write(to: url, options: [.atomic, .completeFileProtection])
+                return url
+            } catch {
+                lastError = "The recovery file couldn't be written."
+                return nil
+            }
+        case .failure(let error):
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
     // MARK: Verification (FR-DISC-04, FR-DISC-05)
 
     func handleVerificationResult(fingerprint: Data, matched: Bool) {
@@ -1340,6 +1787,7 @@ final class AppState: ObservableObject {
 
     /// Ask for the disclosure before answering. See `requestCall`.
     func requestAnswer() {
+        Ringer.shared.stop()
         guard let call = activeCall, call.phase == .incoming else { return }
         pendingDisclosure = .answering(call.fingerprint, video: call.video)
     }
@@ -1405,6 +1853,7 @@ final class AppState: ObservableObject {
             lastError = "Void isn't connected yet. Calls need the network."
             return
         }
+        isCallMinimized = false
         activeCall = CallSession(
             fingerprint: fingerprint, callId: Data(), role: .caller, phase: .publishing, video: video)
         let worker = self.worker
@@ -1468,6 +1917,8 @@ final class AppState: ObservableObject {
 
     /// The callee side: answer, then dial the caller's service.
     private func answerCall() {
+        Ringer.shared.stop()
+        Notifier.shared.clearCall()
         guard var call = activeCall, call.phase == .incoming else { return }
         guard let tor else {
             endCall(reason: .failed, summary: "Void isn't connected, so it couldn't answer.")
@@ -1521,14 +1972,9 @@ final class AppState: ObservableObject {
         audio.onDropped = { [weak self] connectionClosed in
             Task { @MainActor in self?.mediaDropped(callId: callId, connectionClosed: connectionClosed) }
         }
-        var video: CallVideo?
-        if media.isVideo {
-            let pictures = CallVideo(media: media)
-            pictures.onRemoteState = { [weak self] state in self?.remoteVideo = state }
-            pictures.onRemoteRotation = { [weak self] turns in self?.remoteRotation = turns }
-            audio.afterReceive = { [weak pictures] in pictures?.drainRemote() }
-            video = pictures
-        }
+        // Every call, voice too: a voice call gets pictures the moment either
+        // end turns a camera on (D-041).
+        audio.afterReceive = { [videoSlot] in videoSlot.video?.drainRemote() }
         do {
             // A video call is held at arm's length: loudspeaker. A voice call
             // starts at the ear, with a button to change it.
@@ -1539,37 +1985,102 @@ final class AppState: ObservableObject {
             return
         }
         callAudio = audio
-        if let video {
-            remoteVideo = RemoteVideoState()
-            remoteRotation = 0
+        callMedia = media
+        sendingVideo = media.isVideo
+        receivingVideo = media.isVideo
+        canTurnOnVideo = media.isVideo
+        if media.isVideo {
+            let video = ensureVideo(media)
             video.start(cameraAllowed: cameraAllowed)
             isCameraOn = video.isCameraOn
-            callVideo = video
         }
         watchCallStats()
+    }
+
+    /// The call's pictures, made the first time either end has video.
+    private func ensureVideo(_ media: CallMedia) -> CallVideo {
+        if let callVideo { return callVideo }
+        let pictures = CallVideo(media: media)
+        pictures.onRemoteState = { [weak self] state in self?.remoteVideo = state }
+        pictures.onRemoteRotation = { [weak self] turns in self?.remoteRotation = turns }
+        remoteVideo = RemoteVideoState()
+        remoteRotation = 0
+        videoSlot.video = pictures
+        callVideo = pictures
+        return pictures
     }
 
     /// Refresh the call's counts once a second while it runs.
     private func watchCallStats() {
         statsTask?.cancel()
         statsTask = Task { [weak self] in
+            var ticks = 0
             while !Task.isCancelled {
                 guard let self, let audio = self.callAudio else { return }
-                self.callStats = audio.currentStats
-                if let video = self.callVideo {
-                    self.videoStats = video.stats
+                if ticks % 2 == 0 {
+                    self.callStats = audio.currentStats
+                    if let video = self.callVideo {
+                        self.videoStats = video.stats
+                    }
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                ticks += 1
+                if let media = self.callMedia {
+                    let can = media.isVideo || media.peerCanSwitch
+                    if can != self.canTurnOnVideo { self.canTurnOnVideo = can }
+                    if media.receivesVideo, !self.receivingVideo {
+                        self.remoteTurnedOnVideo(media)
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
+        }
+    }
+
+    /// The other end turned its camera on in a voice call: show its picture.
+    private func remoteTurnedOnVideo(_ media: CallMedia) {
+        _ = ensureVideo(media)
+        receivingVideo = true
+        activeCall?.video = true
+        if let call = activeCall {
+            show(notice: "\(name(of: call.fingerprint)) turned on their camera.")
         }
     }
 
     /// Turn the camera on or off during a video call. The other end is told,
     /// and the stream stays the same size on the wire either way.
     func toggleCamera() {
-        guard let video = callVideo else { return }
-        video.setCamera(on: !video.isCameraOn)
-        isCameraOn = video.isCameraOn
+        if sendingVideo, let video = callVideo {
+            video.setCamera(on: !video.isCameraOn)
+            isCameraOn = video.isCameraOn
+        } else if canTurnOnVideo {
+            askingToTurnOnVideo = true
+        } else {
+            show(notice: "They need the latest Void to see video on this call.")
+        }
+    }
+
+    /// Turn the camera on in a voice call, once the user has read what that
+    /// costs (D-041): from then on this end's stream is video-sized.
+    func turnOnVideo() {
+        askingToTurnOnVideo = false
+        CallVideo.requestCamera { [weak self] allowed in
+            guard let self, let media = self.callMedia, self.activeCall?.phase == .active else { return }
+            guard allowed else {
+                self.show(notice: "Void needs the camera for video. You can allow it in Settings.")
+                return
+            }
+            guard media.startSendingVideo() else {
+                self.show(notice: "They need the latest Void to see video on this call.")
+                return
+            }
+            let video = self.ensureVideo(media)
+            video.start(cameraAllowed: true)
+            self.isCameraOn = video.isCameraOn
+            self.sendingVideo = true
+            self.activeCall?.video = true
+            // At arm's length now, as a video call starts.
+            if !self.isSpeaker { self.isSpeaker = true }
+        }
     }
 
     /// Switch between the front and back cameras.
@@ -1610,8 +2121,13 @@ final class AppState: ObservableObject {
             // The engine already answers a second offer "busy"; this is the
             // UI's own guard on the same rule.
             guard activeCall == nil else { break }
+            isCallMinimized = false
             activeCall = CallSession(
                 fingerprint: fingerprint, callId: callId, role: .callee, phase: .incoming, video: video)
+            Ringer.shared.start()
+            if UIApplication.shared.applicationState != .active {
+                Notifier.shared.incomingCall(from: name(of: fingerprint), conversation: fingerprint, video: video)
+            }
         case .answered(_, let callId):
             // Usually the callee's media got here first and the call is already
             // active; the relayed answer then changes nothing.
@@ -1623,6 +2139,9 @@ final class AppState: ObservableObject {
             finishCall(summary: Self.plainLanguage(for: reason))
         case .missed(let fingerprint, _):
             show(notice: "Missed call from \(name(of: fingerprint)).")
+            if UIApplication.shared.applicationState != .active {
+                Notifier.shared.missedCall(from: name(of: fingerprint), conversation: fingerprint)
+            }
         }
     }
 
@@ -1657,8 +2176,17 @@ final class AppState: ObservableObject {
     private func finishCall(summary: String) {
         statsTask?.cancel()
         statsTask = nil
+        Ringer.shared.stop()
+        Notifier.shared.clearCall()
+        videoSlot.video = nil
         callVideo?.stop()
         callVideo = nil
+        callMedia = nil
+        sendingVideo = false
+        receivingVideo = false
+        canTurnOnVideo = false
+        isCallMinimized = false
+        askingToTurnOnVideo = false
         isCameraOn = false
         callAudio?.stop()
         callAudio = nil
@@ -1726,5 +2254,44 @@ private final class WatchedInvites: @unchecked Sendable {
         lock.lock()
         set.removeAll()
         lock.unlock()
+    }
+}
+
+/// A little time to finish something the user started — a file moving, a
+/// message being sealed — if they leave the app partway through. iOS grants
+/// about thirty seconds; when it says time is up, the work is let go and
+/// picks up again on return, as a broken circuit would.
+@MainActor
+enum BackgroundWork {
+    static func begin(_ name: String) -> UIBackgroundTaskIdentifier {
+        var id = UIBackgroundTaskIdentifier.invalid
+        id = UIApplication.shared.beginBackgroundTask(withName: name) {
+            UIApplication.shared.endBackgroundTask(id)
+            id = .invalid
+        }
+        return id
+    }
+
+    static func end(_ id: UIBackgroundTaskIdentifier) {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+    }
+}
+
+/// The app's two tabs.
+enum MainTab: Hashable {
+    case chats
+    case security
+}
+
+/// The call's pictures, where the receiving thread can find them: set on the
+/// main thread when a camera first turns on, read after every frame.
+final class VideoSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: CallVideo?
+
+    var video: CallVideo? {
+        get { lock.withLock { current } }
+        set { lock.withLock { current = newValue } }
     }
 }

@@ -4,12 +4,14 @@
 //! independent of the secret. Rust's `==` on slices short-circuits, so it must
 //! never be used on key material, MACs, or plaintext-derived values.
 //!
-//! These helpers are written without `unsafe` and rely on `black_box` to stop
-//! LLVM from reintroducing a branch. That is a best-effort guarantee at the
-//! language level — the CI `dudect` job (see `.github/workflows/ci.yml`) is
-//! what actually measures it on the built artifact.
+//! Equality and the zero check are the `subtle` crate's (D-045), the
+//! constant-time library curve25519-dalek and the RustCrypto AEADs are built
+//! on; the selects below are a line each. Either way it is a best-effort
+//! guarantee at the language level — the CI `dudect` job (see
+//! `.github/workflows/ci.yml`) is what actually measures it on the built
+//! artifact.
 
-use core::hint::black_box;
+use subtle::ConstantTimeEq;
 
 /// Constant-time equality for byte slices of equal length.
 ///
@@ -21,11 +23,7 @@ pub fn eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut acc: u8 = 0;
-    for i in 0..a.len() {
-        acc |= a[i] ^ b[i];
-    }
-    black_box(acc) == 0
+    bool::from(a.ct_eq(b))
 }
 
 /// Returns `0xFF` if `a == b`, else `0x00`. Branch-free.
@@ -68,11 +66,8 @@ pub fn cswap(choice: u8, a: &mut [u8], b: &mut [u8]) {
 /// Constant-time check that a slice is all zero.
 #[must_use]
 pub fn is_zero(a: &[u8]) -> bool {
-    let mut acc = 0u8;
-    for &x in a {
-        acc |= x;
-    }
-    black_box(acc) == 0
+    let acc = a.iter().fold(0u8, |acc, &x| acc | x);
+    bool::from(acc.ct_eq(&0u8))
 }
 
 #[cfg(test)]

@@ -81,6 +81,19 @@ pub enum Kind {
     /// A group conversation (D-035): its name, members, and admin. Not
     /// expired by retention; its messages are.
     Group = 10,
+    /// A profile picture (D-042): this user's own, or a contact's, by
+    /// reference to its sealed copy. Not expired by retention.
+    Profile = 11,
+    /// Someone this user blocked (D-047): their fingerprint and the name they
+    /// had here. A handshake from them is refused. Not expired by retention.
+    Blocked = 12,
+    /// The unlock and duress PIN hashes (D-047), when a PIN is set. Not
+    /// expired by retention.
+    Pin = 13,
+    /// What collecting over isolated circuits needs to remember (D-048): the
+    /// seed of this device's own cover mailboxes, and the oldest day whose
+    /// mailboxes may still hold something. Not expired by retention.
+    Mailboxes = 14,
 }
 
 impl Kind {
@@ -100,6 +113,10 @@ impl Kind {
             8 => Kind::Invite,
             9 => Kind::Inbox,
             10 => Kind::Group,
+            11 => Kind::Profile,
+            12 => Kind::Blocked,
+            13 => Kind::Pin,
+            14 => Kind::Mailboxes,
             _ => return Err(StoreError::Corrupt),
         })
     }
@@ -854,6 +871,8 @@ mod tests {
             Kind::Outbox,
             Kind::Invite,
             Kind::Inbox,
+            Kind::Group,
+            Kind::Profile,
         ] {
             assert_eq!(Kind::from_byte(k.to_byte()).unwrap(), k);
         }

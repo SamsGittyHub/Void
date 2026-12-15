@@ -213,7 +213,7 @@ impl TorHandle {
                     // every other Void client's, which is a fingerprint.
                     let wanted = matches!(
                         request.request(),
-                        IncomingStreamRequest::Begin(begin) if begin.port() == CALL_PORT
+                        IncomingStreamRequest::Begin(begin) if begin.port().get() == CALL_PORT
                     );
                     if !wanted {
                         let _ = request.reject(End::new_with_reason(EndReason::DONE)).await;
@@ -309,6 +309,18 @@ pub struct MediaReader<R = arti_client::DataReader> {
     filled: usize,
 }
 
+impl<R> MediaReader<R> {
+    /// Read frames of `mode`'s size from the next one on — once the other end
+    /// has said, in its last frame of the old size, that it is switching
+    /// (D-041). Called between frames: `recv_frame` hands a frame over only
+    /// once it is whole, so nothing of the next one has been read.
+    pub fn set_mode(&mut self, mode: MediaMode) {
+        debug_assert_eq!(self.filled, 0, "switched with a frame partly read");
+        self.buf = vec![0u8; mode.frame_len()];
+        self.filled = 0;
+    }
+}
+
 impl<R: AsyncRead + Unpin> MediaReader<R> {
     /// Wait up to two seconds for the next whole frame.
     ///
@@ -367,6 +379,14 @@ pub struct MediaWriter<W = arti_client::DataWriter> {
     pending: Vec<u8>,
     /// Bytes of every frame this call sends.
     frame_len: usize,
+}
+
+impl<W> MediaWriter<W> {
+    /// Send frames of `mode`'s size from the next one on (D-041). The tail of
+    /// a frame of the old size still waiting goes out first, as any would.
+    pub fn set_mode(&mut self, mode: MediaMode) {
+        self.frame_len = mode.frame_len();
+    }
 }
 
 impl<W: AsyncWrite + Unpin> MediaWriter<W> {
@@ -619,6 +639,71 @@ mod tests {
                 .send_frame_within(&[0u8; MEDIA_FRAME_LEN], Duration::from_millis(50))
                 .is_err(),
             "a voice-sized frame on a video call is refused"
+        );
+    }
+
+    #[test]
+    fn a_voice_call_grows_to_video_size_mid_stream_without_losing_a_frame() {
+        use void_proto::call::{control, MediaStream, Role, VIDEO_FRAME_LEN};
+        let rt = runtime();
+        let (far, near) = tokio::io::duplex(64 * VIDEO_FRAME_LEN);
+        let mut writer = MediaWriter {
+            handle: rt.handle().clone(),
+            inner: far,
+            pending: Vec::new(),
+            frame_len: MEDIA_FRAME_LEN,
+        };
+        let mut reader = MediaReader {
+            handle: rt.handle().clone(),
+            inner: near,
+            buf: vec![0u8; MEDIA_FRAME_LEN],
+            filled: 0,
+        };
+        let secret = [9u8; 32];
+        let id = [1u8; 16];
+        let (mut sealer, _) = MediaStream::new(&secret, Role::Caller, id).split();
+        let (_, mut opener) = MediaStream::new(&secret, Role::Callee, id).split();
+        let patience = Duration::from_millis(300);
+
+        // Sending: three voice frames, the switch, then video-size frames —
+        // the way void_call_media_send does it.
+        for i in 0..3u8 {
+            assert!(writer
+                .send_frame_within(&sealer.seal(&[i; 20]).unwrap(), patience)
+                .unwrap());
+        }
+        let (switch, carried) = sealer
+            .seal_frame(
+                &[3; 20],
+                &[],
+                control::CAN_SWITCH | control::SWITCH_TO_VIDEO,
+            )
+            .unwrap();
+        assert!(carried);
+        assert!(writer.send_frame_within(&switch, patience).unwrap());
+        sealer.set_mode(MediaMode::Video);
+        writer.set_mode(MediaMode::Video);
+        for i in 4..7u8 {
+            let frame = sealer.seal_av(&[i; 20], &[i; 300]).unwrap();
+            assert_eq!(frame.len(), VIDEO_FRAME_LEN);
+            assert!(writer.send_frame_within(&frame, patience).unwrap());
+        }
+
+        // Receiving, the way void_call_media_recv does it.
+        let never = AtomicBool::new(false);
+        let mut heard = Vec::new();
+        for _ in 0..7 {
+            let frame = reader.recv_frame_within(&never, patience).unwrap().unwrap();
+            let opened = opener.open_av(&frame).unwrap();
+            heard.push((opened.audio[0], opened.video.len()));
+            if opener.mode() == MediaMode::Audio && opened.control & control::SWITCH_TO_VIDEO != 0 {
+                opener.set_mode(MediaMode::Video);
+                reader.set_mode(MediaMode::Video);
+            }
+        }
+        assert_eq!(
+            heard,
+            vec![(0, 0), (1, 0), (2, 0), (3, 0), (4, 300), (5, 300), (6, 300)]
         );
     }
 

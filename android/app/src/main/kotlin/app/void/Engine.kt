@@ -183,6 +183,10 @@ class Engine private constructor(private var handle: Long) {
                 else -> TrustState.UNVERIFIED
             }
             val name = reader.u16()?.let { reader.string(it) } ?: break
+            // The disappearing-message timer and the restored-contact flag
+            // (D-047). The Android app shows neither yet.
+            reader.u8() ?: break
+            reader.u8() ?: break
             out.add(ContactSummary(fp, trust, name))
         }
         return out

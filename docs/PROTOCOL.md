@@ -1,11 +1,13 @@
-# Void Protocol Specification v4
+# Void Protocol Specification v5
 
 **Status:** Draft, for review before implementation freeze (PRD §11 Phase 1
 deliverable)
-**Protocol identifier:** `void/v4/pqxdh/x25519+mlkem1024/ed25519+mldsa87` —
+**Protocol identifier:** `void/v5/pqxdh/x25519+mlkem1024/ed25519+mldsa87` —
 `v2` added message content framing (§13a); `v3` added call offer timestamps and
 the busy signal (§13b); `v4` added attachments (§9, §13a, §13c) and video calls
-(§13b).
+(§13b); `v5` gave each conversation a new mailbox every day (§4.4), moved
+collection to a circuit per mailbox (§9.1) and replaced padding frames with
+cover deposits (§9.2) (D-048).
 
 This document specifies the bytes on the wire. It is written so that an
 independent implementation could be built from it, and so that a reviewer can
@@ -162,6 +164,40 @@ next_secret = BLAKE3-derive_key("void/v1/queue/rotate", secret || u32(generation
 
 Both parties derive the same next queue without negotiation. The old id is not
 computable from the new one, so a relay that has seen both cannot link them.
+
+### 4.4 A mailbox per day (v5, D-048)
+
+A session's two queues (§5.4, D-013) are not used directly. Each direction's
+mailbox on UTC day `e` is a queue of its own:
+
+```
+e            = unix_seconds / 86400
+day_secret   = BLAKE3-derive_key("void/v1/queue/epoch",
+                                 secret || u32(generation) || u64(e))
+day_queue    = QueueSecret(day_secret, generation 0)      // §4 from here on
+```
+
+A sender deposits into the mailbox for the day it deposits on; an item that
+waited in the outbox past midnight is opened and sealed again for the new day.
+A receiver collects today's mailbox; yesterday's until an hour after midnight;
+tomorrow's in the last hour of today (clock skew either way); and, after time
+away, every day since it last emptied one of that contact's mailboxes — at most
+the relay's 14 — a few at a time, each until it is found empty after its day
+ended. A day's id cannot be computed from another day's, so the relay sees each
+conversation under a different, unlinkable id every day.
+
+Cover mailboxes (§9.2) derive the same way from a random seed that never leaves
+the device:
+
+```
+cover_secret = BLAKE3-derive_key("void/v1/queue/cover",
+                                 seed || u64(e) || u32(index))   // index < 4
+```
+
+*Tests:* `queue::tests::a_days_mailbox_is_the_same_for_both_ends_and_unlinkable_to_the_next`,
+`lanes::a_contacts_mailbox_changes_every_day_and_days_missed_are_caught_up`,
+`lanes::a_message_queued_before_midnight_and_sent_after_still_arrives`,
+`lanes::a_contact_whose_clock_runs_ahead_across_midnight_still_gets_through`.
 
 ---
 
@@ -544,7 +580,7 @@ Frame = u8(type) || u8(0) || u16(0) || u32(body_len) || raw(body) || raw(padding
 | 11 BlobGet | C→R | `raw(token : 32) \|\| u32(index)` |
 | 12 BlobChunk | R→C | `raw(sealed_chunk : 2000)` |
 | 13 BlobDelete | C→R | `raw(token : 32)` |
-| 14 Collect | C→R | `queue_id \|\| challenge \|\| retrieval_public \|\| proof \|\| raw(ack : 32)` |
+| 14 Collect | C→R | `queue_id \|\| challenge \|\| retrieval_public \|\| proof \|\| raw(ack : 32) [\|\| u8(1)]` |
 
 **Collect** (D-037) is Retrieve with an acknowledgement. The relay checks the
 challenge and proof exactly as for Retrieve; then, if `ack` equals
@@ -562,10 +598,15 @@ record_digest = BLAKE3("void/v1/relay/collect-ack" || sealed)
 ```
 
 Retrieve (type 4) still deletes as it delivers, for clients from before
-Collect. A relay from before Collect answers type 14 with Refuse, as it does
-any frame it does not know; a client that gets that answer to its first
-Collect asks again with Retrieve, and if that is answered, collects from that
-relay the old way for the rest of the connection.
+Collect. A v5 client collects only with `Collect`, and so needs a relay that
+has it (every relay since D-037); a v4 client fell back to `Retrieve` when a
+relay refused its first `Collect`.
+
+**The next challenge (v5).** A `Collect` that ends with the byte `1` asks for a
+fresh challenge for the same queue, issued only after its proof verified, and
+the `Delivery` answering it ends with `raw(next_challenge : 32)`. The next
+collection from that queue can then skip the `Challenge` round trip. Without
+the byte, both frames are exactly as before.
 
 **Refusals carry no reason.** A relay distinguishing "bad proof" from "unknown
 queue" from "rate limited" is an oracle for probing which queues exist.
@@ -583,6 +624,31 @@ of their own, over a Tor circuit isolated from its messaging stream, never
 interleaved with deposits and retrievals.
 
 ---
+
+### 9.1 A circuit per mailbox (v5, D-048)
+
+A client collects each queue it reads — each contact's day mailboxes, a
+standby's, an invitation's intro queue, an opened invitation's drop queue,
+its own cover mailboxes — over a *lane*: a stream of its own, over Tor
+circuits shared with no other stream (Arti's isolated client), polled at
+random intervals drawn independently for each lane (2–12 s for a contact,
+0.5–4 s while an invitation is in progress, 3–15 s for cover). A lane never
+names a second queue. The stream that deposits (§9.2) never collects. So the
+relay sees, per circuit, one anonymous queue being collected now and then —
+not a client's set of queues in one burst, and not which circuit deposits for
+whom it collects.
+
+### 9.2 One deposit a second, real or cover (v5, D-048)
+
+The deposit stream carries exactly one `Deposit` per `PAD_INTERVAL_MS` while
+connected. With nothing waiting, the slot's deposit is a sealed dummy record
+(§7, kind 2) into one of the client's own four cover mailboxes for the day,
+chosen at random, which the client collects back over their lanes like any
+other queue. A v5 client sends no `Padding` frames: the relay cannot tell a
+cover deposit from a real one when it arrives, and both are later collected.
+What it can still do is count: a cover mailbox receives several hundred
+deposits a day from one stream, a contact's far fewer (D-048 says what that
+leaves).
 
 ## 10. Push wake
 
@@ -669,6 +735,8 @@ kind 2 = Call         body = CallSignal (§13b)
 kind 3 = Attachment   body = Attachment (§13c)
 kind 4 = Group        body = GroupMessage (§13d)
 kind 5 = Confirm      body = empty
+kind 6 = Profile      body = u8(0)                    -- picture removed
+                           | u8(1) || Attachment      -- the picture (§13c)
 ```
 
 **Confirm** (D-038) says "I have this session, and it is the one I send on."
@@ -676,6 +744,15 @@ Whoever accepts a handshake sends one at once, so the side that scanned learns
 it is connected; and when two sessions with one contact are in play, each end
 sends one on the session it settles on. It is never shown. A client from
 before it cannot decode it and drops it, which is all it needs to do.
+
+**Profile** (D-042) is the sender's profile picture, by reference like any
+file: the platform seals and uploads it, and what goes through each contact's
+ratchet is the `Attachment`. One upload serves every contact, so a recipient
+fetches it and never deletes it from the relay; the relay expires it as it
+does any blob. It is never stored as a message. Each end keeps the references
+it holds as `Kind::Profile` (11) records: its own, sent again to each contact
+made later, and each contact's. A client from before it drops it, as for
+Confirm, and shows the initials it always showed.
 
 An unknown kind is an error, never a silent drop — a message a client cannot
 read must not look to the sender like delivery.
@@ -834,6 +911,31 @@ and makes the next one a keyframe. *Camera off* is a flag inside the
 encryption: the other end shows a placeholder rather than a frozen picture,
 and the frame on the wire is unchanged.
 
+**Turning video on in a voice call (D-041).** Every frame, voice or video, can
+carry a control byte in the last byte of its audio area — whenever the audio is
+at most `MEDIA_PAYLOAD_LEN − 1` bytes, which the 16 kbit/s CBR voice codec
+always is. A receiver reads it only when the audio leaves it free; a receiver
+from before it reads the audio's length and ignores the padding, so to it the
+byte is invisible rather than malformed.
+
+```
+control = 0x01 can switch       -- on every frame a client that knows this sends
+        | 0x02 switch to video  -- "my next frame is video-call size"
+        | 0x04 wants a keyframe -- for an end whose own frames have no slices
+```
+
+Each direction is a stream of its own. To turn its camera on in a voice call,
+an end sets *switch to video* on its next frame with room for it, once the
+other end's frames have said *can switch*; the frame after the one that
+carried it — once that one is on its way — is a video frame, and so is every
+frame after it in that direction. The receiver opens video frames from the
+frame after the one carrying the flag. Frames are written whole and in order
+(the writer drops whole frames before writing, never part of one), so both
+ends change at the same frame. There is no switch back: as in any video call,
+turning the camera off afterwards empties the slices and leaves the frame its
+size. A client that never says *can switch* is never sent a switch, and its
+calls stay voice calls.
+
 *Tests:* `call::tests::*` and `video::tests::*` in `void-proto`,
 `call::tests::*` in `void-tor`, and the call tests in
 `void-client/tests/end_to_end.rs` (see D-028, D-033).
@@ -984,13 +1086,16 @@ expires after the blob TTL instead.
 | `SEALED_RECORD_SIZE` | 1,064 |
 | `FRAME_SIZE` | 2,048 |
 | `PAD_INTERVAL_MS` | 1,000 (D-040; was 5,000) |
-| `RETRIEVAL_JITTER_MS` | 5,000 (D-040; was 30,000) |
+| Mailbox day (`EPOCH_SECONDS`) | 86,400 (D-048) |
+| Skew around midnight (`EPOCH_SKEW_SECONDS`) | 3,600 |
+| Cover mailboxes per day | 4 |
+| Lane poll interval, contact / invitation / cover | 2–12 s / 0.5–4 s / 3–15 s |
 | `KEM_RATCHET_INTERVAL` | 4 |
 | `MAX_SKIP` | 1,000 |
 | `MAX_SKIPPED_STORED` | 2,000 |
 | `MAX_FRAGMENTS` | 512 |
 | Queue TTL | 14 days |
-| Deposit rate limit | 600/queue/hour |
+| Deposit rate limit | 1,200/queue/hour (D-048) |
 | Wake epoch | 6 hours |
 | Invitation TTL | 24 hours |
 | `MEDIA_FRAME_LEN` (voice call frame) | 142 |
@@ -1019,6 +1124,9 @@ expires after the blob TTL instead.
 | Relay cannot read | sealed deposits | `the_relay_never_sees_plaintext` |
 | Relay cannot identify sender | no sender field exists | `the_deposit_contains_no_sender_field` |
 | Relay cannot link queues | independent per-pair derivation | `the_relay_cannot_link_two_queues_of_one_user` |
+| Relay cannot link one client's queues by the circuit that collects them | a lane per queue | `each_mailbox_is_collected_over_a_connection_of_its_own_and_the_send_stream_only_deposits` |
+| Relay cannot follow a conversation's mailbox across days | a mailbox per day | `a_days_mailbox_is_the_same_for_both_ends_and_unlinkable_to_the_next` |
+| Relay cannot tell cover from a real deposit when it arrives | cover is a sealed deposit, collected back | `cover_deposits_go_to_mailboxes_the_device_empties_itself` |
 | Relay cannot move records | queue id is AEAD associated data | `a_relay_that_moves_a_deposit_between_queues_is_detected` |
 | Relay cannot forge messages | ratchet authentication | `a_relay_returning_forged_records_cannot_inject_messages` |
 | Relay cannot destroy a session by replay | receive commits after the tag (§6.5.1) | `a_relay_redelivering_an_old_record_cannot_kill_a_conversation` |
@@ -1054,6 +1162,11 @@ is misleading:
 - It does not prevent Apple or Google from observing push delivery timing.
 - It does not defeat an adversary who can watch both endpoints over a long
   period and correlate.
+- It does not stop a relay that keeps logs from correlating by time: which
+  circuits are active while one phone's app is open, or a collection soon after
+  a deposit. Lanes and day mailboxes remove the identifiers it could link by,
+  not the clock (D-048). Nor does it hide which mailboxes are cover from a
+  relay that counts deposits per mailbox.
 - It does not hide from someone watching your connection that you sent or
   fetched a file, or roughly how big it was: a transfer is a burst about the
   size of the padded file (D-032).

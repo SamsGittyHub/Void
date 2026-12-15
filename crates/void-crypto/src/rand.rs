@@ -7,29 +7,16 @@
 //! fails closed. This mirrors non-negotiable #5: when the secure path is
 //! unavailable, Void stops rather than degrading.
 //!
-//! On iOS and Android the FFI layer overrides this with `SecRandomCopyBytes`
-//! and `/dev/urandom` respectively via the platform hooks in `void-ffi`; the
-//! implementation here is what the Rust core, CLI, and tests use.
+//! The source is the `getrandom` crate (D-045): `getentropy` on Apple
+//! platforms, the `getrandom` system call on Linux and Android — the kernel
+//! CSPRNG, without a file descriptor to run out of. Until D-045 this read
+//! `/dev/urandom`, which is the same pool.
 
 use crate::{CryptoError, Result};
 
 /// Fill `buf` with cryptographically secure random bytes.
-#[cfg(feature = "std")]
 pub fn fill(buf: &mut [u8]) -> Result<()> {
-    use std::io::Read;
-    // `/dev/urandom` is the correct choice on every platform Void targets:
-    // after boot it is seeded and never blocks, and it is the same pool as
-    // `getrandom(2)`. `/dev/random` would add blocking without adding entropy.
-    let mut f = std::fs::File::open("/dev/urandom").map_err(|_| CryptoError::NoEntropy)?;
-    f.read_exact(buf).map_err(|_| CryptoError::NoEntropy)?;
-    Ok(())
-}
-
-#[cfg(not(feature = "std"))]
-pub fn fill(_buf: &mut [u8]) -> Result<()> {
-    // In `no_std` builds the embedder must supply entropy through the FFI
-    // hook; there is no ambient source we are willing to guess at.
-    Err(CryptoError::NoEntropy)
+    getrandom::fill(buf).map_err(|_| CryptoError::NoEntropy)
 }
 
 /// Return a fresh 32-byte random array.

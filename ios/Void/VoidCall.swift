@@ -164,6 +164,26 @@ final class CallMedia: @unchecked Sendable {
     /// Whether the other end says its camera is off.
     var peerCameraOff: Bool { void_call_video_peer_camera_off(handle) }
 
+    // MARK: Turning video on mid-call (D-041)
+
+    /// Whether the other end can take a switch to video in a voice call —
+    /// known once its first frame arrives; never, for an older Void.
+    var peerCanSwitch: Bool { void_call_media_peer_can_switch(handle) }
+
+    /// Start sending video on a voice call. False if the other end can't take
+    /// it. There is no way back for this call: turning the camera off later
+    /// keeps the stream video-sized, as in any video call.
+    func startSendingVideo() -> Bool {
+        void_call_video_start_sending(handle) == statusOk
+    }
+
+    /// Whether this end's stream is video-sized.
+    var sendsVideo: Bool { void_call_media_sends_video(handle) }
+
+    /// Whether the other end's stream is video-sized — its camera may still
+    /// be off.
+    var receivesVideo: Bool { void_call_media_receives_video(handle) }
+
     /// Encrypt and send one encoded audio frame; an empty one is silence, which
     /// keeps the cadence constant while nobody talks. Returns false once the
     /// connection is gone. A frame dropped because the circuit is backed up

@@ -26,7 +26,7 @@ use void_proto::queue::{DepositKey, QueueId, QueueSecret, DEFAULT_TTL_SECONDS};
 use void_proto::ratchet::{Message as RatchetMessage, Ratchet};
 use void_proto::record::{self, Reassembler, Record, RecordKind, RECORD_SIZE};
 use void_proto::wire::{Reader, Writer};
-use void_relay::protocol::{record_digest, Collect, Delivery, Frame, FrameType, Retrieve, NO_ACK};
+use void_relay::protocol::{Frame, FrameType};
 use void_store::db::{Kind, Store};
 use void_store::model::{
     Contact, DeliveryState, Direction, Group, Settings, StoredMessage, TrustState,
@@ -39,6 +39,26 @@ use crate::{ClientError, ClientResult};
 
 #[path = "engine_groups.rs"]
 mod groups;
+
+#[path = "engine_profile.rs"]
+mod profile;
+
+#[path = "engine_manage.rs"]
+mod manage;
+pub use manage::{BlockedContact, PIN_PARAMS};
+
+#[path = "engine_lanes.rs"]
+mod lanes_engine;
+pub use lanes_engine::{COVER_MAILBOXES, EPOCH_SKEW_SECONDS};
+
+/// The key to deposit to a contact on at `now` (Unix seconds): their mailbox
+/// for that UTC day (D-048).
+pub(crate) fn send_key(established: &Established, now: u64) -> DepositKey {
+    established
+        .send_queue
+        .for_epoch(void_proto::queue::epoch_of(now))
+        .deposit_key()
+}
 
 /// One conversation.
 ///
@@ -160,6 +180,12 @@ struct Persisted {
     groups: BTreeMap<[u8; 32], u64>,
     /// Fragments of messages still arriving → their `Kind::Inbox` record ids.
     inbox: BTreeMap<(FragmentSource, u64), Vec<u64>>,
+    /// Blocked identity → its `Kind::Blocked` record id (D-047).
+    blocked: BTreeMap<[u8; 32], u64>,
+    /// The `Kind::Pin` record, when a PIN is set (D-047).
+    pin: Option<u64>,
+    /// The `Kind::Mailboxes` record (D-048).
+    mailboxes: Option<u64>,
     /// Whether an inbox write is waiting for a flush. Fragments are written
     /// as they arrive and flushed once per retrieval, not once per fragment:
     /// a flush rewrites the whole file.
@@ -195,6 +221,9 @@ impl Persisted {
             groups: BTreeMap::new(),
             inbox: BTreeMap::new(),
             inbox_dirty: false,
+            blocked: BTreeMap::new(),
+            pin: None,
+            mailboxes: None,
         }
     }
 }
@@ -668,6 +697,15 @@ pub enum ContactEvent {
         /// Who.
         contact_fingerprint: [u8; 32],
     },
+    /// Something about a contact changed that the list or the conversation
+    /// shows — they set the disappearing-message timer (D-047).
+    Changed {
+        /// Whose.
+        contact_fingerprint: [u8; 32],
+    },
+    /// Messages were deleted — they expired, or a history was cleared — so a
+    /// history on screen should be read again (D-047).
+    HistoryChanged,
 }
 
 /// A fresh id for an outgoing message.
@@ -716,6 +754,9 @@ pub struct Engine {
     calls: BTreeMap<[u8; 32], ActiveCall>,
     /// Call events waiting for the platform layer to collect.
     call_events: Vec<CallEvent>,
+    /// Contacts whose profile picture changed since the platform last asked
+    /// (D-042).
+    profile_changes: Vec<[u8; 32]>,
     /// Group conversations (D-035), by group id.
     groups: BTreeMap<[u8; 32], Group>,
     /// Group posts already received this run, so a second copy — the
@@ -727,46 +768,38 @@ pub struct Engine {
     /// sender retried a deposit whose answer was lost — is acknowledged
     /// again but not processed again.
     seen_records: SeenRecords,
-    /// Whether the relay on this connection keeps a record until it is
-    /// acknowledged (D-037). `None` until its first answer says; `Some(false)`
-    /// for a relay from before that, which this engine still collects from,
-    /// the old way. Found out again on every new connection.
-    relay_collects: Option<bool>,
+    /// People this user blocked (D-047). No handshake from them is accepted.
+    blocked: BTreeMap<[u8; 32], BlockedContact>,
+    /// Contacts restored from a recovery file with no session yet (D-047):
+    /// their name, verification and timer wait for them to reconnect.
+    dormant: BTreeMap<[u8; 32], Contact>,
+    /// The unlock and duress PIN hashes, when a PIN is set (D-047).
+    pin: Option<void_store::vault::PinVerifier>,
+    /// The latest time this engine was told, in Unix seconds — for choosing
+    /// a day's mailbox where a caller has no time to hand.
+    clock: u64,
+    /// One lane per queue collected, by queue id (D-048).
+    lanes: BTreeMap<QueueId, lanes_engine::Lane>,
+    /// Opens each lane's isolated stream, once the platform has Tor (D-048).
+    /// Without one, lanes are collected inline on `transport`.
+    lane_opener: Option<Arc<dyn crate::lanes::LaneOpener>>,
+    /// Where lanes' threads report.
+    lane_reports: (
+        std::sync::mpsc::Sender<crate::lanes::Report>,
+        std::sync::mpsc::Receiver<crate::lanes::Report>,
+    ),
+    /// Cover seed and which days' mailboxes are emptied (D-048).
+    mailboxes: lanes_engine::Mailboxes,
+    /// Past days found empty, not yet folded into `mailboxes`.
+    epochs_emptied: BTreeSet<([u8; 32], u64)>,
+    /// Yesterday's cover mailboxes emptied this run.
+    covers_emptied: BTreeSet<(u64, u32)>,
+    /// When the retention sweep last ran (Unix seconds).
+    last_sweep: u64,
+    /// Whether a lane collected a record this tick (cover aside).
+    collected_this_tick: bool,
 }
 
-/// Whose records a queue holds, for [`Engine::collect_everything`].
-#[derive(Clone, Copy)]
-enum Owner {
-    /// A contact's session or standby (D-038); which is told by the queue.
-    Contact([u8; 32]),
-    /// One of our invitations, waiting for a handshake.
-    Invite(QueueId),
-    /// An invitation the user opened, still arriving.
-    Fetch(QueueId),
-}
-
-/// One queue being collected.
-struct CollectJob {
-    queue: QueueSecret,
-    owner: Owner,
-    /// The digest of the record it delivered last, to acknowledge.
-    ack: [u8; 32],
-    /// Asked the old way after a refusal, to find out what the relay knows.
-    probing: bool,
-}
-
-impl CollectJob {
-    fn new(queue: QueueSecret, owner: Owner) -> CollectJob {
-        CollectJob {
-            queue,
-            owner,
-            ack: NO_ACK,
-            probing: false,
-        }
-    }
-}
-
-/// The digests of the most recent records collected, oldest first.
 #[derive(Default)]
 struct SeenRecords {
     order: std::collections::VecDeque<[u8; 32]>,
@@ -832,10 +865,22 @@ impl Engine {
             persisted: None,
             calls: BTreeMap::new(),
             call_events: Vec::new(),
+            profile_changes: Vec::new(),
             groups: BTreeMap::new(),
             seen_posts: BTreeSet::new(),
             seen_records: SeenRecords::default(),
-            relay_collects: None,
+            blocked: BTreeMap::new(),
+            dormant: BTreeMap::new(),
+            pin: None,
+            clock: now_ms / 1000,
+            lanes: BTreeMap::new(),
+            lane_opener: None,
+            lane_reports: std::sync::mpsc::channel(),
+            mailboxes: lanes_engine::Mailboxes::default(),
+            epochs_emptied: BTreeSet::new(),
+            covers_emptied: BTreeSet::new(),
+            last_sweep: 0,
+            collected_this_tick: false,
         })
     }
 
@@ -1020,7 +1065,55 @@ impl Engine {
         }
         let inbox = store.list(Kind::Inbox).map_err(|_| ClientError::Storage)?;
 
+        let mut blocked_ids = BTreeMap::new();
+        let mut blocked = BTreeMap::new();
+        for r in store
+            .list(Kind::Blocked)
+            .map_err(|_| ClientError::Storage)?
+        {
+            if let Some(b) = manage::decode_blocked(&r.payload) {
+                blocked_ids.insert(b.fingerprint, r.id);
+                blocked.insert(b.fingerprint, b);
+            }
+        }
+        let mut pin_id = None;
+        let mut pin = None;
+        if let Some(r) = store
+            .list(Kind::Pin)
+            .map_err(|_| ClientError::Storage)?
+            .first()
+        {
+            pin = Some(
+                void_store::vault::PinVerifier::decode(&r.payload)
+                    .map_err(|_| ClientError::Storage)?,
+            );
+            pin_id = Some(r.id);
+        }
+        // A contact with no session is one restored from a recovery file and
+        // not yet reconnected (D-047). Kept, unless they were blocked since.
+        let dormant: BTreeMap<[u8; 32], Contact> = contacts_by_fp
+            .into_iter()
+            .filter(|(fp, _)| !blocked.contains_key(fp))
+            .collect();
+
+        let mut mailboxes_id = None;
+        let mut mailboxes = lanes_engine::Mailboxes::default();
+        if let Some(r) = store
+            .list(Kind::Mailboxes)
+            .map_err(|_| ClientError::Storage)?
+            .first()
+        {
+            if let Some(m) = lanes_engine::Mailboxes::decode(&r.payload) {
+                mailboxes = m;
+            }
+            mailboxes_id = Some(r.id);
+        }
+
         let mut engine = Engine::new(identity, settings, transport, mode, now_ms)?;
+        engine.mailboxes = mailboxes;
+        engine.blocked = blocked;
+        engine.pin = pin;
+        engine.dormant = dormant;
         engine.sessions = sessions;
         engine.outbox = outbox;
         engine.pending_invites = pending_invites;
@@ -1032,6 +1125,9 @@ impl Engine {
         persisted.outgoing_messages = outgoing_messages;
         persisted.invites = invite_ids;
         persisted.groups = group_ids;
+        persisted.blocked = blocked_ids;
+        persisted.pin = pin_id;
+        persisted.mailboxes = mailboxes_id;
         engine.persisted = Some(persisted);
 
         engine.refeed_inbox(inbox, now_ms);
@@ -1083,6 +1179,13 @@ impl Engine {
         self.groups.clear();
         self.seen_posts.clear();
         self.seen_records.clear();
+        self.blocked.clear();
+        self.dormant.clear();
+        self.pin = None;
+        self.lanes.clear();
+        self.mailboxes = lanes_engine::Mailboxes::default();
+        self.epochs_emptied.clear();
+        self.covers_emptied.clear();
         // The identity's secret keys are what would let this process go on
         // acting as the user. Replacing them drops the real ones, which wipe
         // themselves; the stand-in is derived from fixed zero seeds and belongs
@@ -1229,8 +1332,9 @@ impl Engine {
             return Err(ClientError::InsecureTransport);
         }
         self.transport = transport;
-        // Perhaps a different relay, or the same one updated.
-        self.relay_collects = None;
+        // A new connection means the old circuits are gone too, or about to
+        // be: every lane opens a fresh one (D-048).
+        self.reset_lanes();
         Ok(())
     }
 
@@ -1646,7 +1750,7 @@ impl Engine {
             if opened {
                 self.refeed_fetch(&id, now);
             }
-            self.scheduler.request_retrieval_next_slot();
+            // Its lane is opened on the next tick and polled at once (D-048).
             Ok(id)
         } else {
             let parsed = Invite::from_link(link).map_err(|_| ClientError::InvalidInvite)?;
@@ -1917,7 +2021,15 @@ impl Engine {
     /// may have verified is unchanged, so the verification still holds, and so
     /// does the name they chose unless this handshake came with a new one.
     fn contact_for_new_session(&self, identity: IdentityPublic, name: &str, now: u64) -> Contact {
-        match self.sessions.get(&identity.fingerprint()) {
+        let fingerprint = identity.fingerprint();
+        // A contact restored from a recovery file reconnecting (D-047): the
+        // same identity, so the same security code — what the user verified,
+        // named and set for them still holds, the name included, since their
+        // history is filed under it.
+        if let Some(restored) = self.dormant.get(&fingerprint) {
+            return restored.clone();
+        }
+        match self.sessions.get(&fingerprint) {
             Some(existing) => {
                 let mut contact = existing.contact.clone();
                 if !name.is_empty() {
@@ -1960,6 +2072,9 @@ impl Engine {
         let fingerprint = bundle.identity.fingerprint();
         if fingerprint == self.fingerprint() {
             return Err(ClientError::OwnInvite);
+        }
+        if self.blocked.contains_key(&fingerprint) {
+            return Err(ClientError::Blocked);
         }
         // Checked before anything is derived, so a refused rescan changes
         // nothing: not the existing session, not the outbox.
@@ -2017,6 +2132,9 @@ impl Engine {
         established: Established,
         now: u64,
     ) {
+        self.dormant.remove(&fingerprint);
+        // A new session's mailboxes hold nothing from before today (D-048).
+        self.mailboxes_start(fingerprint);
         let previous = self.sessions.remove(&fingerprint);
         let standby = previous.map(|old| Standby {
             established: old.established,
@@ -2208,6 +2326,7 @@ impl Engine {
     /// Queue a confirmation on the session this side sends on (D-038). Not
     /// stored, not shown; one record on the ordinary schedule.
     fn send_confirm(&mut self, fingerprint: &[u8; 32]) -> ClientResult<()> {
+        let clock = self.clock;
         let session = self
             .sessions
             .get_mut(fingerprint)
@@ -2218,7 +2337,7 @@ impl Engine {
             .encrypt(&Content::Confirm.encode())
             .map_err(|_| ClientError::Protocol)?
             .encode();
-        let deposit_key = session.established.send_queue.deposit_key();
+        let deposit_key = send_key(&session.established, clock);
         self.persist_session(*fingerprint)?;
         let message_id = new_message_id()?;
         self.enqueue(
@@ -2273,6 +2392,11 @@ impl Engine {
             _ => return Err(ClientError::Protocol),
         };
 
+        // Someone this user blocked: refused, and the invitation is kept for
+        // whoever it was meant for. They are not told.
+        if self.blocked.contains_key(&initial.identity.fingerprint()) {
+            return Err(ClientError::Blocked);
+        }
         // Everything verified. Only now does anything change.
         let contact_label = pending.contact_label.clone();
         self.forget_invite(&invite_id);
@@ -2358,198 +2482,6 @@ impl Engine {
         }
     }
 
-    /// Collect every queue this engine reads — each contact's session and
-    /// standby, every invitation waiting for an answer (oldest first), and
-    /// every opened invitation still arriving — handing each record to its
-    /// owner before telling the relay it arrived (D-037).
-    ///
-    /// All queues are asked at once (D-040): each round sends one challenge
-    /// per queue still being collected, in one batch, then one `Collect` per
-    /// queue, in another, and processes the answers in order. Asking them one
-    /// at a time took two round trips per queue — over Tor, most of a second
-    /// each — and held up the send slots behind it, so the more contacts
-    /// someone had, the slower everything they sent and received. The relay
-    /// sees exactly the frames it saw before.
-    ///
-    /// Returns what arrived, and the transport error that stopped collection,
-    /// if any — alongside what arrived, never instead of it.
-    fn collect_everything(&mut self, now_ms: u64) -> (Vec<ReceivedMessage>, Option<ClientError>) {
-        let now = now_ms / 1000;
-        let mut jobs: Vec<CollectJob> = Vec::new();
-        for (fp, session) in &self.sessions {
-            jobs.push(CollectJob::new(
-                session.established.recv_queue.clone(),
-                Owner::Contact(*fp),
-            ));
-            if let Some(standby) = &session.standby {
-                jobs.push(CollectJob::new(
-                    standby.established.recv_queue.clone(),
-                    Owner::Contact(*fp),
-                ));
-            }
-        }
-        // Oldest invitation first. Someone who scanned a second code because
-        // the first attempt looked stuck sent two handshakes, the second
-        // against the newer invitation; taken in this order, the session that
-        // wins here is the one they made last (D-038).
-        let mut invites: Vec<(u64, QueueId, QueueSecret)> = self
-            .pending_invites
-            .iter()
-            .map(|(id, p)| (p.forget_after, *id, p.intro_queue.clone()))
-            .collect();
-        invites.sort_unstable_by_key(|(forget_after, id, _)| (*forget_after, *id));
-        for (_, id, queue) in invites {
-            jobs.push(CollectJob::new(queue, Owner::Invite(id)));
-        }
-        for (id, fetch) in &self.fetches {
-            if let (None, Some(short)) = (&fetch.body, &fetch.short) {
-                jobs.push(CollectJob::new(short.drop_queue(), Owner::Fetch(*id)));
-            }
-        }
-
-        let mut messages = Vec::new();
-        // Bounded, like every loop that talks to the relay: a hostile relay
-        // must not be able to keep us here. One more than a full batch, so the
-        // last record of a full batch is acknowledged.
-        for _ in 0..=64 {
-            if jobs.is_empty() {
-                break;
-            }
-            let challenges: Vec<Frame> = jobs
-                .iter()
-                .map(|j| Frame::new(FrameType::Challenge, j.queue.queue_id().to_vec()))
-                .collect();
-            let replies = match self.transport.exchange_batch(&challenges) {
-                Ok(replies) => replies,
-                Err(error) => return (messages, Some(error)),
-            };
-            let mut asked = Vec::with_capacity(jobs.len());
-            let mut requests = Vec::with_capacity(jobs.len());
-            for (job, reply) in jobs.drain(..).zip(replies) {
-                if reply.kind != FrameType::ChallengeReply || reply.body.len() != 32 {
-                    continue;
-                }
-                let mut challenge = [0u8; 32];
-                challenge.copy_from_slice(&reply.body);
-                let queue_id = job.queue.queue_id();
-                let retrieval_public = job.queue.retrieval_public();
-                let proof = job.queue.prove_retrieval(&challenge);
-                let acknowledged = self.relay_collects != Some(false);
-                requests.push(if acknowledged {
-                    Frame::new(
-                        FrameType::Collect,
-                        Collect {
-                            queue_id,
-                            challenge,
-                            retrieval_public,
-                            proof,
-                            ack: job.ack,
-                        }
-                        .encode(),
-                    )
-                } else {
-                    Frame::new(
-                        FrameType::Retrieve,
-                        Retrieve {
-                            queue_id,
-                            challenge,
-                            retrieval_public,
-                            proof,
-                        }
-                        .encode(),
-                    )
-                });
-                asked.push((job, acknowledged));
-            }
-            let responses = match self.transport.exchange_batch(&requests) {
-                Ok(responses) => responses,
-                Err(error) => return (messages, Some(error)),
-            };
-            for ((mut job, acknowledged), response) in asked.into_iter().zip(responses) {
-                if response.kind != FrameType::Delivery {
-                    // A relay from before D-037 refuses a frame it does not
-                    // know. Ask it the old way; if that works, it is such a
-                    // relay, and this connection collects the old way.
-                    if acknowledged && self.relay_collects != Some(true) {
-                        self.relay_collects = Some(false);
-                        job.probing = true;
-                        jobs.push(job);
-                    } else if job.probing && !acknowledged {
-                        // Refused the old way too: it was not the frame it
-                        // objected to. Ask again next time.
-                        self.relay_collects = None;
-                    }
-                    continue;
-                }
-                if acknowledged {
-                    self.relay_collects = Some(true);
-                }
-                let Ok(delivery) = Delivery::decode(&response.body) else {
-                    return (messages, Some(ClientError::Protocol));
-                };
-                if delivery.sealed.is_empty() {
-                    self.collection_drained(&job, now);
-                    continue;
-                }
-                let digest = record_digest(&delivery.sealed);
-                // Delivered twice — the acknowledgement for it was lost — or
-                // deposited twice: acknowledge it again, process it once.
-                if !self.seen_records.contains(&digest) {
-                    let deposit = Deposit {
-                        queue_id: job.queue.queue_id(),
-                        sealed: delivery.sealed,
-                    };
-                    match job.owner {
-                        Owner::Contact(fp) => {
-                            if let Ok(Some(message)) =
-                                self.receive_contact_deposit(&fp, &deposit, now_ms)
-                            {
-                                messages.push(message);
-                            }
-                        }
-                        Owner::Invite(id) => self.receive_invite_deposit(&id, &deposit, now),
-                        Owner::Fetch(id) => {
-                            let queue = job.queue.clone();
-                            self.receive_fetch_deposit(&id, &queue, &deposit, now);
-                        }
-                    }
-                    self.seen_records.insert(digest);
-                    // On disk before the relay is told it may forget it.
-                    self.flush_inbox();
-                }
-                job.ack = digest;
-                if !acknowledged && delivery.remaining == 0 {
-                    self.collection_drained(&job, now);
-                    continue;
-                }
-                jobs.push(job);
-            }
-        }
-        (messages, None)
-    }
-
-    /// A queue was collected to the end. A retiring standby waited for
-    /// exactly that (D-038) — its own queue, read to the end in a collection
-    /// later than the one that decided to retire it. Which session is the
-    /// standby can change partway through a collection, so it is matched by
-    /// queue, never by the role the queue had when the collection began.
-    fn collection_drained(&mut self, job: &CollectJob, now: u64) {
-        let Owner::Contact(fp) = job.owner else {
-            return;
-        };
-        let due = self
-            .sessions
-            .get(&fp)
-            .and_then(|s| s.standby.as_ref())
-            .is_some_and(|b| {
-                b.established.recv_queue.queue_id() == job.queue.queue_id()
-                    && b.retire_at.is_some_and(|decided| now > decided)
-            });
-        if due {
-            self.drop_retired_standby(&fp);
-        }
-    }
-
     /// Send a message.
     ///
     /// Returns the local message id. The message is queued, not transmitted:
@@ -2563,6 +2495,7 @@ impl Engine {
                 now,
             );
         }
+        let clock = self.clock;
         let session = self
             .sessions
             .get_mut(fingerprint)
@@ -2579,7 +2512,7 @@ impl Engine {
             .encrypt(&Content::text(text).encode())
             .map_err(|_| ClientError::Protocol)?;
         let payload = ratchet_message.encode();
-        let deposit_key = session.established.send_queue.deposit_key();
+        let deposit_key = send_key(&session.established, clock);
 
         // The ratchet just stepped, so the persisted session record is stale
         // the instant this returns — write it before anything can observe it.
@@ -2622,6 +2555,7 @@ impl Engine {
                 now,
             );
         }
+        let clock = self.clock;
         let session = self
             .sessions
             .get_mut(fingerprint)
@@ -2633,7 +2567,7 @@ impl Engine {
         let encrypted = session.established.ratchet.encrypt(&plaintext);
         plaintext.zeroize();
         let payload = encrypted.map_err(|_| ClientError::Protocol)?.encode();
-        let deposit_key = session.established.send_queue.deposit_key();
+        let deposit_key = send_key(&session.established, clock);
         self.persist_session(*fingerprint)?;
 
         let message_id = new_message_id()?;
@@ -2658,6 +2592,7 @@ impl Engine {
     /// not stored in the message history, because a ringing phone is not a
     /// thing the user said.
     fn send_signal(&mut self, fingerprint: &[u8; 32], signal: CallSignal) -> ClientResult<u64> {
+        let clock = self.clock;
         let session = self
             .sessions
             .get_mut(fingerprint)
@@ -2671,7 +2606,7 @@ impl Engine {
             .encrypt(&Content::Call(signal).encode())
             .map_err(|_| ClientError::Protocol)?;
         let payload = ratchet_message.encode();
-        let deposit_key = session.established.send_queue.deposit_key();
+        let deposit_key = send_key(&session.established, clock);
         self.persist_session(*fingerprint)?;
         let message_id = new_message_id()?;
         self.enqueue(*fingerprint, &deposit_key, &payload, message_id, None, true)?;
@@ -2978,10 +2913,20 @@ impl Engine {
     /// FR-TRANS-05, and it is reported through [`TickOutcome::Offline`].
     pub fn tick(&mut self, now_ms: u64) -> ClientResult<TickOutcome> {
         let now = now_ms / 1000;
+        self.clock = self.clock.max(now);
         self.expire_invites(now);
         self.expire_fetches(now);
         self.expire_calls(now);
         self.expire_standbys(now);
+
+        // FR-STOR-04's periodic sweep, once a minute. What it deletes, a
+        // history on screen should stop showing.
+        if now.saturating_sub(self.last_sweep) >= 60 {
+            self.last_sweep = now;
+            if self.run_retention_sweep(now).unwrap_or(0) > 0 {
+                self.contact_events.push(ContactEvent::HistoryChanged);
+            }
+        }
 
         let connected = self.transport.is_connected();
         self.scheduler.set_connected(connected, now_ms);
@@ -2992,22 +2937,43 @@ impl Engine {
             // this, and decides from it when to re-attach Tor.
             return Ok(TickOutcome::Offline);
         }
-        let has_work = !self.outbox.is_empty();
 
-        match self.scheduler.poll(now_ms, has_work)? {
-            Action::Wait(d) => Ok(TickOutcome::Waiting(d)),
-            Action::SendPadding => {
-                let frame = Frame::padding().map_err(|_| ClientError::Protocol)?;
-                match self.transport.exchange(&frame) {
-                    Ok(_) => Ok(TickOutcome::SentPadding),
-                    Err(_) => Ok(TickOutcome::Offline),
-                }
-            }
-            Action::SendPayload => {
+        // Collection (D-048): every lane due is polled — on its own thread
+        // and circuit in the apps, inline here for tests — and what the lanes
+        // found is processed. Independent of the send slot below.
+        self.collected_this_tick = false;
+        let (received, lane_error) = self.run_lanes(now_ms);
+        self.flush_inbox();
+        if lane_error.is_some() && received.is_empty() {
+            return Ok(TickOutcome::Offline);
+        }
+
+        let has_work = !self.outbox.is_empty();
+        let sent = match self.scheduler.poll(now_ms, has_work)? {
+            Action::Wait(d) => TickOutcome::Waiting(d),
+            Action::SendPadding => self.send_cover(now_ms)?,
+            Action::SendPayload => self.send_first_in_outbox()?,
+        };
+        // A record collected this tick — a message, or a piece of a
+        // handshake or invitation — is reported, as a retrieval always was.
+        if received.is_empty() && !self.collected_this_tick {
+            Ok(sent)
+        } else {
+            Ok(TickOutcome::Retrieved(received))
+        }
+    }
+
+    /// Deposit the outbox's first item, in this send slot.
+    fn send_first_in_outbox(&mut self) -> ClientResult<TickOutcome> {
+        {
+            {
+                let Some(deposit) = self.current_deposit(0) else {
+                    return Ok(TickOutcome::SentPadding);
+                };
                 let Some(item) = self.outbox.first().cloned() else {
                     return Ok(TickOutcome::SentPadding);
                 };
-                let frame = Frame::new(FrameType::Deposit, item.deposit.encode());
+                let frame = Frame::new(FrameType::Deposit, deposit.encode());
                 match self.transport.exchange(&frame) {
                     Ok(resp) if resp.kind == FrameType::Ack => {
                         let removed = self.outbox.remove(0);
@@ -3044,22 +3010,21 @@ impl Engine {
                     }
                 }
             }
-            Action::Retrieve => {
-                let (received, error) = self.collect_everything(now_ms);
-                self.flush_inbox();
-                // Piggybacks on the retrieval cadence rather than running
-                // every tick: retrieval is already jittered to roughly
-                // RETRIEVAL_JITTER_MS, so the sweep runs "periodically"
-                // (FR-STOR-04) without adding a second timer to reason about.
-                let _ = self.run_retention_sweep(now);
-                // Messages collected before the transport failed are still
-                // delivered: the relay has already deleted them. Only a
-                // retrieval that got nothing at all reports being offline.
-                if received.is_empty() && error == Some(ClientError::TorUnavailable) {
-                    return Ok(TickOutcome::Offline);
-                }
-                Ok(TickOutcome::Retrieved(received))
-            }
+        }
+    }
+
+    /// Rewrite the stored copy of an outbox item whose deposit changed
+    /// (resealed for a new day's mailbox, D-048).
+    pub(crate) fn repersist_outbox_item(&mut self, index: usize) {
+        let Some(item) = self.outbox.get(index) else {
+            return;
+        };
+        let (Some(id), payload) = (item.persisted_id, encode_outbox_item(item)) else {
+            return;
+        };
+        if let Some(persisted) = &mut self.persisted {
+            let _ = persisted.store.update(id, &payload);
+            let _ = persisted.store.flush();
         }
     }
 
@@ -3073,14 +3038,14 @@ impl Engine {
     fn receive_session_deposit(
         &mut self,
         fingerprint: &[u8; 32],
+        key: &DepositKey,
         deposit: &Deposit,
         now_ms: u64,
     ) -> ClientResult<Option<ReceivedMessage>> {
         let Some(session) = self.sessions.get_mut(fingerprint) else {
             return Ok(None);
         };
-        let Ok(record) = envelope::open(&session.established.recv_queue.deposit_key(), deposit)
-        else {
+        let Ok(record) = envelope::open(key, deposit) else {
             return Ok(None);
         };
         // A record that will not reassemble is discarded, not fatal. A relay
@@ -3109,28 +3074,37 @@ impl Engine {
     /// is the primary at the moment: a confirmation partway through a batch
     /// can swap the two (D-038), and the rest of that batch still belongs to
     /// the session whose queue it was collected from.
+    /// A record from one of a contact's day mailboxes (D-048): `queue` is
+    /// the mailbox it came from, `epoch` its day. Which session it belongs to
+    /// is decided now, from the sessions as they are — the primary and the
+    /// standby can change places while a lane is open (D-038).
     fn receive_contact_deposit(
         &mut self,
         fingerprint: &[u8; 32],
+        epoch: u64,
+        queue: &QueueSecret,
         deposit: &Deposit,
         now_ms: u64,
     ) -> ClientResult<Option<ReceivedMessage>> {
-        let on_standby = match self.sessions.get(fingerprint) {
+        let standby = match self.sessions.get(fingerprint) {
             None => return Ok(None),
-            Some(s) if s.established.recv_queue.queue_id() == deposit.queue_id => false,
+            Some(s) if s.established.recv_queue.for_epoch(epoch).queue_id() == deposit.queue_id => {
+                false
+            }
             Some(s)
-                if s.standby
-                    .as_ref()
-                    .is_some_and(|b| b.established.recv_queue.queue_id() == deposit.queue_id) =>
+                if s.standby.as_ref().is_some_and(|b| {
+                    b.established.recv_queue.for_epoch(epoch).queue_id() == deposit.queue_id
+                }) =>
             {
                 true
             }
             Some(_) => return Ok(None),
         };
-        if on_standby {
-            self.receive_standby_deposit(fingerprint, deposit, now_ms)
+        let key = queue.deposit_key();
+        if standby {
+            self.receive_standby_deposit(fingerprint, &key, deposit, now_ms)
         } else {
-            self.receive_session_deposit(fingerprint, deposit, now_ms)
+            self.receive_session_deposit(fingerprint, &key, deposit, now_ms)
         }
     }
 
@@ -3141,6 +3115,7 @@ impl Engine {
     fn receive_standby_deposit(
         &mut self,
         fingerprint: &[u8; 32],
+        key: &DepositKey,
         deposit: &Deposit,
         now_ms: u64,
     ) -> ClientResult<Option<ReceivedMessage>> {
@@ -3151,8 +3126,7 @@ impl Engine {
         else {
             return Ok(None);
         };
-        let Ok(record) = envelope::open(&standby.established.recv_queue.deposit_key(), deposit)
-        else {
+        let Ok(record) = envelope::open(key, deposit) else {
             return Ok(None);
         };
         match standby.reassembler.push(&record) {
@@ -3274,6 +3248,14 @@ impl Engine {
             }
             Some(Content::Group(message)) => {
                 self.receive_group_message(*fingerprint, message, now_ms / 1000)
+            }
+            Some(Content::Profile(picture)) => {
+                self.receive_profile(*fingerprint, picture);
+                Ok(None)
+            }
+            Some(Content::Timer(code)) => {
+                self.receive_timer(fingerprint, code, now_ms / 1000);
+                Ok(None)
             }
             Some(Content::Call(signal)) => {
                 // Signalling is never stored as a message and never shown in a
@@ -3552,11 +3534,14 @@ impl Engine {
         let Ok(records) = persisted.store.list(Kind::Message) else {
             return Vec::new();
         };
-        records
+        let mut ids: Vec<BlobId> = records
             .iter()
             .filter_map(|r| StoredMessage::decode(&r.payload).ok())
             .filter_map(|m| m.attachment.as_ref().map(Attachment::blob_id))
-            .collect()
+            .collect();
+        // Profile pictures are not messages, and do not expire with them.
+        ids.extend(self.profile_pictures().iter().map(|(_, p)| p.blob_id()));
+        ids
     }
 
     /// How many messages are waiting to be sent.

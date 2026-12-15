@@ -1,0 +1,29 @@
+# D-046: dependency updates arrive as pull requests, so CI (tests, cargo audit,
+# cargo deny, the dependency allow-list) judges each one before it can land.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      # Arti's crates move together and only build together. Each release is
+      # read for onion-service changes before merging: calls host onion
+      # services on the phone (D-024).
+      arti:
+        patterns:
+          - "arti-*"
+          - "tor-*"
+          - "safelog"
+      # The rest of Arti's tree and everything else, minor and patch only.
+      # void-crypto pins its crates exactly, so those come one at a time and
+      # need check_deps.sh's pins updated by hand.
+      everything-else:
+        update-types:
+          - minor
+          - patch
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

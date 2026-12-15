@@ -6,7 +6,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -55,7 +55,13 @@ pub struct Relay {
     blobs: Mutex<BlobStore>,
     push: Box<dyn PushSender>,
     shutdown: AtomicBool,
+    /// Counts requests that may have changed what is held, so a caller
+    /// keeping a snapshot (D-049) knows when to write one.
+    changes: AtomicU64,
 }
+
+/// The first bytes of a relay snapshot (D-049), with its version.
+const SNAPSHOT_MAGIC: &[u8; 8] = b"VOIDRLY1";
 
 impl Relay {
     /// Build a relay.
@@ -66,7 +72,55 @@ impl Relay {
             blobs: Mutex::new(BlobStore::new(config.blobs)),
             push,
             shutdown: AtomicBool::new(false),
+            changes: AtomicU64::new(0),
         }
+    }
+
+    /// A count that moves whenever something held may have changed: a
+    /// deposit, a collection, a blob stored or deleted, a sweep.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
+    /// Everything waiting to be collected, as bytes (D-049): sealed records
+    /// and finished attachments with their expiry times, nothing else. See
+    /// [`QueueStore::snapshot`].
+    pub fn snapshot(&self) -> RelayResult<Vec<u8>> {
+        let mut w = void_proto::wire::Writer::new();
+        w.raw(SNAPSHOT_MAGIC);
+        self.store
+            .lock()
+            .map_err(|_| RelayError::Io)?
+            .snapshot(&mut w);
+        self.blobs
+            .lock()
+            .map_err(|_| RelayError::Io)?
+            .snapshot(&mut w);
+        Ok(w.finish())
+    }
+
+    /// Load what [`Relay::snapshot`] wrote, into a relay that holds nothing
+    /// yet. Returns how many records and attachments were kept.
+    pub fn restore_snapshot(&self, bytes: &[u8], now: u64) -> RelayResult<(usize, usize)> {
+        let mut r = void_proto::wire::Reader::new(bytes);
+        let magic = r
+            .raw(SNAPSHOT_MAGIC.len())
+            .map_err(|_| RelayError::Malformed)?;
+        if magic != SNAPSHOT_MAGIC {
+            return Err(RelayError::Malformed);
+        }
+        let records = self
+            .store
+            .lock()
+            .map_err(|_| RelayError::Io)?
+            .restore(&mut r, now)?;
+        let blobs = self
+            .blobs
+            .lock()
+            .map_err(|_| RelayError::Io)?
+            .restore(&mut r, now)?;
+        r.finish().map_err(|_| RelayError::Malformed)?;
+        Ok((records, blobs))
     }
 
     /// Handle one request frame and produce the response.
@@ -74,6 +128,16 @@ impl Relay {
     /// Every path returns a frame of the same size. There is no path that
     /// returns nothing, because silence is itself a signal.
     pub fn handle(&self, request: &Frame, now: u64) -> RelayResult<Frame> {
+        if matches!(
+            request.kind,
+            FrameType::Deposit
+                | FrameType::Retrieve
+                | FrameType::Collect
+                | FrameType::BlobPut
+                | FrameType::BlobDelete
+        ) {
+            self.changes.fetch_add(1, Ordering::Relaxed);
+        }
         match request.kind {
             FrameType::Deposit => self.handle_deposit(request, now),
             FrameType::Challenge => self.handle_challenge(request, now),
@@ -177,6 +241,7 @@ impl Relay {
                 let d = Delivery {
                     sealed: rec.sealed,
                     remaining: remaining as u32,
+                    next_challenge: None,
                 };
                 Ok(Frame::new(FrameType::Delivery, d.encode()))
             }
@@ -190,6 +255,7 @@ impl Relay {
                 let d = Delivery {
                     sealed: Vec::new(),
                     remaining: 0,
+                    next_challenge: None,
                 };
                 Ok(Frame::new(FrameType::Delivery, d.encode()))
             }
@@ -205,20 +271,31 @@ impl Relay {
         let req = Collect::decode(&request.body)?;
         let result = {
             let mut store = self.store.lock().map_err(|_| RelayError::Io)?;
-            store.collect(req.queue_id, &req.challenge, &req.ack, now, || {
+            let collected = store.collect(req.queue_id, &req.challenge, &req.ack, now, || {
                 void_proto::queue::verify_retrieval_proof(
                     &req.queue_id,
                     &req.retrieval_public,
                     &req.challenge,
                     &req.proof,
                 )
+            });
+            // D-048: issued only after a valid proof, so only whoever may
+            // collect from the queue ever holds one handed out this way.
+            collected.map(|(record, behind)| {
+                let next = if req.want_next_challenge {
+                    store.issue_challenge(req.queue_id, now).ok()
+                } else {
+                    None
+                };
+                (record, behind, next)
             })
         };
         match result {
-            Ok((record, behind)) => {
+            Ok((record, behind, next_challenge)) => {
                 let d = Delivery {
                     sealed: record.map(|r| r.sealed).unwrap_or_default(),
                     remaining: u32::try_from(behind).unwrap_or(u32::MAX),
+                    next_challenge,
                 };
                 Ok(Frame::new(FrameType::Delivery, d.encode()))
             }
@@ -253,7 +330,11 @@ impl Relay {
             store.sweep(now, epoch)
         };
         let mut blobs = self.blobs.lock().map_err(|_| RelayError::Io)?;
-        Ok(records + blobs.sweep(now))
+        let swept = records + blobs.sweep(now);
+        if swept > 0 {
+            self.changes.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(swept)
     }
 
     /// Operational metrics. Deliberately aggregate only: there is no per-queue
@@ -514,6 +595,7 @@ mod tests {
                     retrieval_public: secret.retrieval_public(),
                     proof: secret.prove_retrieval(&challenge),
                     ack,
+                    want_next_challenge: false,
                 }
                 .encode(),
             ),
@@ -558,6 +640,121 @@ mod tests {
     }
 
     #[test]
+    fn a_collect_can_carry_the_next_challenge_so_the_next_needs_no_round_trip() {
+        use crate::protocol::{record_digest, NO_ACK};
+        let r = relay();
+        let secret = qsecret(5);
+        let q = secret.queue_id();
+        r.handle(&deposit_frame(q), 0).unwrap();
+        r.handle(&deposit_frame(q), 0).unwrap();
+        let ch = r
+            .handle(&Frame::new(FrameType::Challenge, q.to_vec()), 0)
+            .unwrap();
+        let mut challenge = [0u8; 32];
+        challenge.copy_from_slice(&ch.body);
+        let mut ack = NO_ACK;
+        let mut got = 0;
+        for _ in 0..4 {
+            let resp = r
+                .handle(
+                    &Frame::new(
+                        FrameType::Collect,
+                        Collect {
+                            queue_id: q,
+                            challenge,
+                            retrieval_public: secret.retrieval_public(),
+                            proof: secret.prove_retrieval(&challenge),
+                            ack,
+                            want_next_challenge: true,
+                        }
+                        .encode(),
+                    ),
+                    0,
+                )
+                .unwrap();
+            assert_eq!(resp.kind, FrameType::Delivery);
+            let d = Delivery::decode(&resp.body).unwrap();
+            challenge = d.next_challenge.expect("asked for, so given");
+            if d.sealed.is_empty() {
+                break;
+            }
+            got += 1;
+            ack = record_digest(&d.sealed);
+        }
+        assert_eq!(got, 2, "both records, one round trip each after the first");
+        // A challenge handed out this way is single-use like any other.
+        let reuse = Collect {
+            queue_id: q,
+            challenge: [9u8; 32],
+            retrieval_public: secret.retrieval_public(),
+            proof: secret.prove_retrieval(&[9u8; 32]),
+            ack: NO_ACK,
+            want_next_challenge: true,
+        };
+        let resp = r
+            .handle(&Frame::new(FrameType::Collect, reuse.encode()), 0)
+            .unwrap();
+        assert_eq!(resp.kind, FrameType::Refuse);
+        assert!(resp.body.is_empty(), "a refusal gives no challenge away");
+    }
+
+    #[test]
+    fn a_snapshot_brings_back_what_was_waiting_and_nothing_else() {
+        use crate::protocol::{BlobPut, Delivery, NO_ACK};
+        let r = relay();
+        let secret = qsecret(7);
+        let q = secret.queue_id();
+        r.handle(&deposit_frame(q), 100).unwrap();
+        r.handle(&deposit_frame(q), 100).unwrap();
+        // A finished attachment, and one still uploading.
+        let token = [8u8; 32];
+        for index in 0..8 {
+            let put = BlobPut {
+                token,
+                index,
+                count: 8,
+                sealed: vec![index as u8; void_proto::attachment::SEALED_CHUNK_LEN],
+            };
+            r.handle(&Frame::new(FrameType::BlobPut, put.encode()), 100)
+                .unwrap();
+        }
+        let half = BlobPut {
+            token: [9u8; 32],
+            index: 0,
+            count: 8,
+            sealed: vec![1u8; void_proto::attachment::SEALED_CHUNK_LEN],
+        };
+        r.handle(&Frame::new(FrameType::BlobPut, half.encode()), 100)
+            .unwrap();
+        assert!(r.changes() > 0);
+
+        let bytes = r.snapshot().unwrap();
+        let back = relay();
+        assert_eq!(back.restore_snapshot(&bytes, 200).unwrap(), (2, 1));
+        // The records are collectable again, exactly as deposited.
+        let first = Delivery::decode(&collect_acked(&back, &secret, NO_ACK, 200).body).unwrap();
+        assert_eq!(first.remaining, 1);
+        let get = crate::protocol::BlobGet { token, index: 3 };
+        let chunk = back
+            .handle(&Frame::new(FrameType::BlobGet, get.encode()), 200)
+            .unwrap();
+        assert_eq!(chunk.kind, FrameType::BlobChunk);
+        assert_eq!(
+            chunk.body,
+            vec![3u8; void_proto::attachment::SEALED_CHUNK_LEN]
+        );
+        // Past their expiry, nothing comes back.
+        let later = relay();
+        let far = 100 + crate::store::Config::default().ttl_seconds + 1;
+        assert_eq!(later.restore_snapshot(&bytes, far).unwrap(), (0, 0));
+        // Anything else is refused, not half read.
+        assert!(relay().restore_snapshot(b"not a snapshot", 0).is_err());
+        assert!(relay()
+            .restore_snapshot(&bytes[..bytes.len() - 3], 0)
+            .is_err());
+    }
+
+    #[test]
     fn a_collect_with_a_bad_proof_is_refused_like_a_retrieve() {
         use crate::protocol::NO_ACK;
         let r = relay();
@@ -579,6 +776,7 @@ mod tests {
                         retrieval_public: secret.retrieval_public(),
                         proof: [0u8; 64],
                         ack: NO_ACK,
+                        want_next_challenge: false,
                     }
                     .encode(),
                 ),

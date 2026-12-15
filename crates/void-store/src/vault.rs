@@ -393,6 +393,67 @@ impl PinVerifier {
         }
     }
 
+    /// Encode for storage (`Kind::Pin`, D-047): the parameters, the salt and
+    /// the hashes — never a PIN. A record holds a duress hash only if one is
+    /// set; that it does is visible to whoever can open the database, which
+    /// is exactly whoever could already read everything in it.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = void_proto::wire::Writer::new();
+        w.u32(self.params.m_cost)
+            .u32(self.params.t_cost)
+            .u32(self.params.lanes)
+            .u32(self.params.out_len as u32)
+            .bytes16(&self.salt)
+            .bytes16(&self.unlock_hash);
+        match &self.duress_hash {
+            Some(h) => {
+                w.u8(1).bytes16(h);
+            }
+            None => {
+                w.u8(0).bytes16(&[]);
+            }
+        }
+        w.finish()
+    }
+
+    /// Decode a stored verifier.
+    pub fn decode(bytes: &[u8]) -> StoreResult<PinVerifier> {
+        let bad = |_| StoreError::Corrupt;
+        let mut r = void_proto::wire::Reader::new(bytes);
+        let params = argon2::Params {
+            m_cost: r.u32().map_err(bad)?,
+            t_cost: r.u32().map_err(bad)?,
+            lanes: r.u32().map_err(bad)?,
+            out_len: r.u32().map_err(bad)? as usize,
+        };
+        let salt = r.bytes16().map_err(bad)?.to_vec();
+        let unlock_hash = r.bytes16().map_err(bad)?.to_vec();
+        let duress_hash = match r.u8().map_err(bad)? {
+            0 => {
+                r.bytes16().map_err(bad)?;
+                None
+            }
+            1 => Some(r.bytes16().map_err(bad)?.to_vec()),
+            _ => return Err(StoreError::Corrupt),
+        };
+        r.finish().map_err(bad)?;
+        if unlock_hash.len() != params.out_len
+            || duress_hash
+                .as_ref()
+                .is_some_and(|h| h.len() != params.out_len)
+        {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(PinVerifier {
+            unlock_hash,
+            duress_hash,
+            salt,
+            params,
+            failed_attempts: AtomicBool::new(false),
+        })
+    }
+
     /// Whether a duress PIN is configured. For the settings screen only —
     /// never expose this over any interface an examiner could reach.
     #[must_use]
@@ -413,6 +474,22 @@ mod tests {
 
     fn weak() -> argon2::Params {
         argon2::Params::TEST_ONLY_WEAK
+    }
+
+    #[test]
+    fn a_stored_verifier_classifies_pins_as_the_original_did() {
+        let v = PinVerifier::new(b"123456", Some(b"999999"), b"salt-salt-salt-1", weak()).unwrap();
+        let restored = PinVerifier::decode(&v.encode()).unwrap();
+        assert_eq!(restored.check(b"123456").unwrap(), PinOutcome::Unlock);
+        assert_eq!(restored.check(b"999999").unwrap(), PinOutcome::Duress);
+        assert_eq!(restored.check(b"000000").unwrap(), PinOutcome::Wrong);
+        assert!(restored.has_duress_pin());
+
+        let plain = PinVerifier::new(b"123456", None, b"salt-salt-salt-1", weak()).unwrap();
+        let restored = PinVerifier::decode(&plain.encode()).unwrap();
+        assert!(!restored.has_duress_pin());
+        assert_eq!(restored.check(b"123456").unwrap(), PinOutcome::Unlock);
+        assert!(PinVerifier::decode(&plain.encode()[..10]).is_err());
     }
 
     #[test]

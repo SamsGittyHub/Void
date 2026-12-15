@@ -11,7 +11,7 @@
 //! - "Forever" exists, because a journalist may need a record and lying to
 //!   them about whether it is kept would be worse. It is last in the list.
 
-use crate::db::{Backend, Database, Kind};
+use crate::db::{Backend, Database, Kind, Store};
 use crate::StoreResult;
 
 /// How long messages are kept.
@@ -158,6 +158,44 @@ impl DisappearingTimer {
         }
     }
 
+    /// The code this timer travels and is stored as (D-047). Zero is off.
+    #[must_use]
+    pub fn to_byte(self) -> u8 {
+        match self {
+            DisappearingTimer::Off => 0,
+            DisappearingTimer::OneHour => 1,
+            DisappearingTimer::OneDay => 2,
+            DisappearingTimer::SevenDays => 3,
+            DisappearingTimer::ThirtyDays => 4,
+        }
+    }
+
+    /// The timer a code names, or `None` for a code this version does not
+    /// know — which a receiver must not read as "off".
+    #[must_use]
+    pub fn from_byte(b: u8) -> Option<DisappearingTimer> {
+        Some(match b {
+            0 => DisappearingTimer::Off,
+            1 => DisappearingTimer::OneHour,
+            2 => DisappearingTimer::OneDay,
+            3 => DisappearingTimer::SevenDays,
+            4 => DisappearingTimer::ThirtyDays,
+            _ => return None,
+        })
+    }
+
+    /// Plain-language label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            DisappearingTimer::Off => "Off",
+            DisappearingTimer::OneHour => "1 hour",
+            DisappearingTimer::OneDay => "1 day",
+            DisappearingTimer::SevenDays => "7 days",
+            DisappearingTimer::ThirtyDays => "30 days",
+        }
+    }
+
     /// The options FR-MSG-09 specifies, shortest first.
     #[must_use]
     pub fn ordered_options() -> [DisappearingTimer; 5] {
@@ -191,37 +229,51 @@ pub fn sweep<B: Backend>(db: &mut Database<B>, now: u64) -> StoreResult<usize> {
 ///
 /// Shortening retention must take effect on existing messages immediately —
 /// otherwise a user who tightens the setting because they are about to cross a
-/// border is not actually protected. Lengthening it does **not** revive
-/// already-deleted messages, and does not extend existing ones, because a
-/// message the user believed would expire at time T must expire at time T.
+/// border is not actually protected. Each message is kept no longer than the
+/// new period counted from its own timestamp, so one already older than that
+/// is expired now and goes at the next sweep. Lengthening it does **not**
+/// revive already-deleted messages, and does not extend existing ones, because
+/// a message the user believed would expire at time T must expire at time T.
 pub fn apply_policy_change<B: Backend>(
     db: &mut Database<B>,
     new_policy: RetentionPolicy,
     now: u64,
 ) -> StoreResult<usize> {
-    let new_expiry = new_policy.expires_at(now);
-    let ids: Vec<(u64, u64)> = db
+    tighten_existing(db, new_policy, now)
+}
+
+/// [`apply_policy_change`] for any [`Store`] — what the engine holds.
+pub fn tighten_existing(
+    store: &mut dyn Store,
+    new_policy: RetentionPolicy,
+    now: u64,
+) -> StoreResult<usize> {
+    let Some(lifetime) = new_policy.seconds() else {
+        // "Keep until I delete them" shortens nothing.
+        return Ok(0);
+    };
+    let records: Vec<(u64, u64, u64)> = store
         .list(Kind::Message)?
         .iter()
-        .map(|r| (r.id, r.expires_at))
+        .map(|r| {
+            // A record that will not decode still gets the new limit, from now.
+            let stamped = crate::model::StoredMessage::decode(&r.payload)
+                .map(|m| m.timestamp.min(now))
+                .unwrap_or(now);
+            (r.id, r.expires_at, stamped)
+        })
         .collect();
 
     let mut tightened = 0usize;
-    for (id, current) in ids {
-        let should = match (current, new_expiry) {
-            // Currently never expires; the new policy gives it an expiry.
-            (0, e) if e != 0 => Some(e),
-            // New expiry is sooner than the current one.
-            (c, e) if e != 0 && e < c => Some(e),
-            _ => None,
-        };
-        if let Some(e) = should {
-            db.set_expiry(id, e)?;
+    for (id, current, stamped) in records {
+        let new_expiry = stamped.saturating_add(lifetime).max(1);
+        if current == 0 || new_expiry < current {
+            store.set_expiry(id, new_expiry)?;
             tightened += 1;
         }
     }
     if tightened > 0 {
-        db.flush()?;
+        store.flush()?;
     }
     Ok(tightened)
 }
@@ -322,6 +374,52 @@ mod tests {
         assert_eq!(changed, 2);
         assert_eq!(d.get(far).unwrap().unwrap().expires_at, now + 86400);
         assert_eq!(d.get(never).unwrap().unwrap().expires_at, now + 86400);
+    }
+
+    #[test]
+    fn shortening_deletes_what_is_already_older_than_the_new_limit() {
+        use crate::model::{DeliveryState, Direction, StoredMessage};
+        let mut d = db();
+        let now = 10_000_000u64;
+        let message = |at: u64| StoredMessage {
+            contact_fingerprint: [1u8; 32],
+            direction: Direction::Incoming,
+            timestamp: at,
+            body: "x".into(),
+            delivery: DeliveryState::Received,
+            attachment: None,
+            group_post: None,
+            notice: false,
+        };
+        // Three days old and an hour old, both kept for thirty days so far.
+        let old = d
+            .insert(
+                crate::db::Kind::Message,
+                now + 27 * 86400,
+                &message(now - 3 * 86400).encode(),
+            )
+            .unwrap();
+        let recent = d
+            .insert(
+                crate::db::Kind::Message,
+                now + 30 * 86400,
+                &message(now - 3600).encode(),
+            )
+            .unwrap();
+        d.flush().unwrap();
+
+        assert_eq!(
+            apply_policy_change(&mut d, RetentionPolicy::OneDay, now).unwrap(),
+            2
+        );
+        assert_eq!(
+            d.get(recent).unwrap().unwrap().expires_at,
+            now - 3600 + 86400
+        );
+        // Gone at the next sweep, not a day from now.
+        assert_eq!(sweep(&mut d, now).unwrap(), 1);
+        assert!(d.get(old).unwrap().is_none());
+        assert!(d.get(recent).unwrap().is_some());
     }
 
     #[test]

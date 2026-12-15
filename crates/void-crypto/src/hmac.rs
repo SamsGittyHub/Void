@@ -1,6 +1,12 @@
-//! HMAC-SHA-256 (RFC 2104) and HMAC-SHA-512.
+//! HMAC-SHA-256 (RFC 2104) and HMAC-SHA-512, from RustCrypto's `hmac`.
+//!
+//! This project's own HMAC until D-045; now a wrapper over the `hmac` crate
+//! Arti already builds into the app. The RFC 4231 vectors below still run.
 
-use crate::sha2::{Sha256, Sha512};
+use hmac::{KeyInit, Mac};
+
+type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+type HmacSha512 = hmac::Hmac<sha2::Sha512>;
 
 /// HMAC-SHA-256.
 #[must_use]
@@ -11,59 +17,20 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 /// HMAC-SHA-256 over several parts, avoiding an intermediate concatenation.
 #[must_use]
 pub fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    const BLOCK: usize = Sha256::BLOCK_LEN;
-    let mut k = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        k[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK];
-    let mut opad = [0x5cu8; BLOCK];
-    for i in 0..BLOCK {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
+    // HMAC accepts a key of any length; this cannot fail.
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
     for p in parts {
-        inner.update(p);
+        mac.update(p);
     }
-    let inner_digest = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_digest);
-    let out = outer.finalize();
-
-    // The pads carry the key; wipe them.
-    crate::zeroize::Zeroize::zeroize(&mut k);
-    crate::zeroize::Zeroize::zeroize(&mut ipad);
-    crate::zeroize::Zeroize::zeroize(&mut opad);
-    out
+    mac.finalize().into_bytes().into()
 }
 
 /// HMAC-SHA-512.
 #[must_use]
 pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
-    const BLOCK: usize = Sha512::BLOCK_LEN;
-    let mut k = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        k[..64].copy_from_slice(&Sha512::digest(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK];
-    let mut opad = [0x5cu8; BLOCK];
-    for i in 0..BLOCK {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-    let inner = Sha512::digest_parts(&[&ipad, data]);
-    let out = Sha512::digest_parts(&[&opad, &inner]);
-    crate::zeroize::Zeroize::zeroize(&mut k);
-    crate::zeroize::Zeroize::zeroize(&mut ipad);
-    crate::zeroize::Zeroize::zeroize(&mut opad);
-    out
+    let mut mac = <HmacSha512 as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().into()
 }
 
 /// Constant-time HMAC verification. Always use this rather than comparing
