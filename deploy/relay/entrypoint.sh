@@ -18,7 +18,9 @@ TORRC
 
 tor -f /tmp/torrc &
 tor_pid=$!
-void-relayd --listen 127.0.0.1:9443 --state "$DATA/relay.snapshot" &
+# void-relayd writes its progress to stderr, which Railway shows as errors:
+# send it to stdout. A relay that fails still stops the container below.
+void-relayd --listen 127.0.0.1:9443 --state "$DATA/relay.snapshot" 2>&1 &
 relay_pid=$!
 
 # The address is the relay's public key, and nothing secret: it goes in the
