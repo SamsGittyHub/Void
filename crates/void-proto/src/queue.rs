@@ -275,6 +275,65 @@ impl QueueSecret {
     }
 }
 
+/// How long a conversation keeps one mailbox (D-048): a UTC day.
+///
+/// Both people in a conversation derive the same mailbox for a day from the
+/// queue secret the handshake gave them, so a contact's mailbox changes every
+/// midnight without a word exchanged, and a relay sees a different, unlinkable
+/// id each day. A day, not an hour: whoever was away collects every day's
+/// mailbox since they last emptied one, each over a circuit of its own, and a
+/// fortnight's absence (the relay's limit) is then fifteen, not 336.
+pub const EPOCH_SECONDS: u64 = 24 * 60 * 60;
+
+/// The day `now` (Unix seconds) falls in.
+#[must_use]
+pub fn epoch_of(now: u64) -> u64 {
+    now / EPOCH_SECONDS
+}
+
+fn derive_with(context: &[u8], input: &[u8]) -> [u8; 32] {
+    blake3::derive_key_32(core::str::from_utf8(context).unwrap_or_default(), input)
+}
+
+impl QueueSecret {
+    /// This conversation's mailbox on `epoch` (D-048): a queue of its own,
+    /// derived from this secret, so both ends compute it and nobody else can.
+    /// The id cannot be computed from another day's, so a relay that has seen
+    /// both cannot link them.
+    #[must_use]
+    pub fn for_epoch(&self, epoch: u64) -> QueueSecret {
+        let mut input = [0u8; 44];
+        input[..32].copy_from_slice(&self.secret);
+        input[32..36].copy_from_slice(&self.generation.to_be_bytes());
+        input[36..].copy_from_slice(&epoch.to_be_bytes());
+        let secret = derive_with(kdf::LABEL_QUEUE_EPOCH, &input);
+        input.zeroize();
+        QueueSecret {
+            secret,
+            generation: 0,
+        }
+    }
+
+    /// One of this device's own cover mailboxes on `epoch` (D-048): where a
+    /// send slot with nothing to send deposits a sealed dummy record, which
+    /// the device then collects like any other — so on the relay a cover
+    /// deposit looks like a real one, and is collected like one. `seed` is
+    /// random, kept on this device, and never sent anywhere.
+    #[must_use]
+    pub fn cover(seed: &[u8; 32], epoch: u64, index: u32) -> QueueSecret {
+        let mut input = [0u8; 44];
+        input[..32].copy_from_slice(seed);
+        input[32..40].copy_from_slice(&epoch.to_be_bytes());
+        input[40..].copy_from_slice(&index.to_be_bytes());
+        let secret = derive_with(kdf::LABEL_QUEUE_COVER, &input);
+        input.zeroize();
+        QueueSecret {
+            secret,
+            generation: 0,
+        }
+    }
+}
+
 /// A relay's view of a queue: only what it is allowed to know.
 ///
 /// This type exists so that the relay implementation cannot accidentally hold
@@ -293,12 +352,55 @@ pub struct RelayQueueView {
 pub const DEFAULT_TTL_SECONDS: u64 = 14 * 24 * 60 * 60;
 
 /// Default per-queue deposit rate limit (FR-ABUSE-03): deposits per hour.
-pub const DEFAULT_DEPOSIT_RATE_PER_HOUR: u32 = 600;
+///
+/// 1,200 since D-048, from 600: a phone with nothing to send deposits cover
+/// into four mailboxes of its own, up to one deposit a second between them —
+/// about 900 an hour each — and a cover deposit refused for the limit would
+/// tell the relay which mailboxes are cover. The bound that keeps a flood off
+/// the disk is still `max_records_per_queue` (1,000).
+pub const DEFAULT_DEPOSIT_RATE_PER_HOUR: u32 = 1_200;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::collections::BTreeSet;
+
+    #[test]
+    fn a_days_mailbox_is_the_same_for_both_ends_and_unlinkable_to_the_next() {
+        let shared = QueueSecret::from_parts([7u8; 32], 0);
+        let mine = QueueSecret::from_parts([7u8; 32], 0);
+        let today = epoch_of(1_800_000_000);
+        assert_eq!(
+            shared.for_epoch(today).queue_id(),
+            mine.for_epoch(today).queue_id()
+        );
+        let ids: BTreeSet<QueueId> = (0..30)
+            .map(|d| shared.for_epoch(today + d).queue_id())
+            .chain([shared.queue_id()])
+            .collect();
+        assert_eq!(
+            ids.len(),
+            31,
+            "every day's id is new, and none is the base queue's"
+        );
+        // The day's queue is a queue like any other: its own deposit key and
+        // its own retrieval authority.
+        let day = shared.for_epoch(today);
+        assert_ne!(day.envelope_key(), shared.envelope_key());
+        assert!(day.verify_retrieval(b"c", &day.prove_retrieval(b"c")));
+        assert!(!shared.verify_retrieval(b"c", &day.prove_retrieval(b"c")));
+        assert_eq!(epoch_of(EPOCH_SECONDS * 5 - 1), 4);
+        assert_eq!(epoch_of(EPOCH_SECONDS * 5), 5);
+    }
+
+    #[test]
+    fn cover_mailboxes_differ_by_seed_day_and_index() {
+        let a = QueueSecret::cover(&[1u8; 32], 100, 0).queue_id();
+        assert_eq!(a, QueueSecret::cover(&[1u8; 32], 100, 0).queue_id());
+        assert_ne!(a, QueueSecret::cover(&[2u8; 32], 100, 0).queue_id());
+        assert_ne!(a, QueueSecret::cover(&[1u8; 32], 101, 0).queue_id());
+        assert_ne!(a, QueueSecret::cover(&[1u8; 32], 100, 1).queue_id());
+    }
 
     #[test]
     fn queue_ids_are_stable_and_secret_dependent() {

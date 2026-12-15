@@ -1,5 +1,5 @@
-//! The send scheduler: constant-rate padding and jittered retrieval
-//! (FR-MSG-06, FR-MSG-07).
+//! The send scheduler: one fixed-size deposit per emission slot, real or
+//! cover (FR-MSG-06), and nothing else.
 //!
 //! ## What v1.0 got wrong, and what this does instead
 //!
@@ -18,80 +18,34 @@
 //!    it is constant-rate and uniform-size, so an observer cannot tell whether
 //!    any given emission carries a message.**
 //!
-//! That is the honest version of the claim, and it is what §9.2 says the threat
-//! model was downgraded to.
+//! ## Since D-048: only deposits
 //!
-//! ## Jitter, and why it is quantised
-//!
-//! Retrieval is scheduled with randomised delay (FR-MSG-07) so that a relay
-//! cannot tie a deposit at time T to a collection at time T+ε. The jitter is
-//! drawn without modulo bias — see `void_crypto::rand::below` — because a
-//! biased delay distribution is itself a weak fingerprint.
-//!
-//! The drawn delay is then **quantised to the emission grid**: a retrieval
-//! occupies a scheduled slot rather than creating one. This is a deliberate
-//! second-order decision. Unquantised jitter would mean a retrieval frame
-//! appears at a moment no other frame would have, which makes the retrieval
-//! itself visible in the timing even though its *contents* are not — the
-//! observer learns "this client just checked its queue", which is close to
-//! learning "this client is expecting something". Quantising costs granularity
-//! and buys the property that every frame is on the grid, indistinguishable
-//! from every other frame.
-//!
-//! The consequence is that the effective delay is a multiple of
-//! [`PAD_INTERVAL_MS`], so [`RETRIEVAL_JITTER_MS`] is sized to span several
-//! slots rather than a fraction of one.
-//!
-//! A push wake (FR-NOTIF-02) bypasses this schedule: the client builds a
-//! circuit and retrieves immediately. That is the trade the user accepted when
-//! they enabled push, and §9.3.1 states it.
+//! Until D-048 a slot could also be a retrieval of every queue at once, timed
+//! by a jittered schedule quantised to this grid (D-014). Collection now runs
+//! on lanes — one isolated circuit per mailbox, each polled on its own random
+//! schedule (`crate::lanes`) — so this stream carries deposits only: a real
+//! record when the outbox has one, and otherwise a sealed dummy record
+//! deposited into one of this device's own cover mailboxes, which the relay
+//! cannot tell from a real deposit. "Padding" below means that.
 
 use std::time::Duration;
 
-use void_crypto::rand;
 use void_proto::record::PAD_INTERVAL_MS;
 
-use crate::{ClientError, ClientResult};
-
-/// Minimum delay before a scheduled retrieval, in milliseconds.
-pub const RETRIEVAL_MIN_DELAY_MS: u64 = 500;
-
-/// Maximum additional randomised delay before a retrieval, in milliseconds.
-///
-/// Spans five emission slots at the current [`PAD_INTERVAL_MS`], giving a
-/// retrieval delay uniform over roughly {0, 1, 2, 3, 4, 5} seconds once
-/// quantised. It was thirty seconds; D-040 shortened it so messages arrive in
-/// seconds, knowing what that costs: a relay comparing when a record was
-/// deposited with when a queue was next collected now has a window of five
-/// seconds to match them in, not thirty.
-pub const RETRIEVAL_JITTER_MS: u64 = 5_000;
-
-/// How many emission slots the retrieval jitter can span.
-pub const RETRIEVAL_JITTER_SLOTS: u64 = RETRIEVAL_JITTER_MS / PAD_INTERVAL_MS;
-
-// Quantisation (D-014) means the jitter is only useful if it spans several
-// slots. A compile-time assertion rather than a test, because a future change
-// to either constant that collapses the jitter should not build at all.
-const _: () = assert!(
-    RETRIEVAL_JITTER_SLOTS >= 4,
-    "retrieval jitter must span at least four emission slots to decorrelate \
-     deposit from collection; see docs/DECISIONS.md#d-014"
-);
+use crate::ClientResult;
 
 /// What the scheduler wants done next.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     /// Emit a real payload record from the outbox.
     SendPayload,
-    /// Emit a dummy record. Indistinguishable on the wire from a payload.
+    /// Emit a cover deposit. Indistinguishable on the wire from a payload.
     SendPadding,
-    /// Poll the queues for incoming records.
-    Retrieve,
     /// Nothing is due yet; sleep for this long.
     Wait(Duration),
 }
 
-/// Drives the constant-rate emission and jittered retrieval schedule.
+/// Drives the constant-rate emission schedule.
 ///
 /// The scheduler is a pure state machine over a caller-supplied clock, so tests
 /// can run a simulated month in milliseconds and assert on the resulting
@@ -99,17 +53,9 @@ pub enum Action {
 pub struct Scheduler {
     /// Milliseconds since some fixed origin, supplied by the caller.
     next_emit_ms: u64,
-    next_retrieve_ms: u64,
     connected: bool,
     emitted_payload: u64,
     emitted_padding: u64,
-    /// Whether the last slot was a retrieval. With a short jitter, a slow
-    /// circuit can make a retrieval due again by the time the last one
-    /// finished; with work waiting, the next slot goes to the work (D-040).
-    last_was_retrieval: bool,
-    /// A retrieval asked for by [`Scheduler::request_retrieval_next_slot`],
-    /// which takes the next slot whatever the last one was.
-    expedited: bool,
 }
 
 impl Scheduler {
@@ -117,18 +63,10 @@ impl Scheduler {
     pub fn new(now_ms: u64) -> ClientResult<Scheduler> {
         Ok(Scheduler {
             next_emit_ms: now_ms,
-            next_retrieve_ms: now_ms.saturating_add(Self::draw_jitter()?),
             connected: false,
             emitted_payload: 0,
             emitted_padding: 0,
-            last_was_retrieval: false,
-            expedited: false,
         })
-    }
-
-    fn draw_jitter() -> ClientResult<u64> {
-        let extra = rand::below(RETRIEVAL_JITTER_MS + 1).map_err(|_| ClientError::Entropy)?;
-        Ok(RETRIEVAL_MIN_DELAY_MS + extra)
     }
 
     /// Tell the scheduler whether a connection is open.
@@ -154,24 +92,12 @@ impl Scheduler {
     ///
     /// ## The invariant
     ///
-    /// The schedule produces **exactly one frame per
-    /// [`PAD_INTERVAL_MS`]**, always, while connected. What varies is the
-    /// frame's *type*, never its *timing*:
-    ///
-    /// 1. a retrieval, if one is due (the jittered schedule),
-    /// 2. otherwise a payload, if the outbox has work,
-    /// 3. otherwise a dummy record.
-    ///
-    /// Modelling retrieval as a *choice within* a slot rather than an extra
-    /// event is the whole point. An earlier version let a due retrieval preempt
-    /// an emission, which meant the emission grid shifted whenever a retrieval
-    /// landed — and since retrieval timing is jittered, that shift was
-    /// observable. Now the grid is fixed and the jitter only decides which of
-    /// three identically-sized frames occupies a slot.
-    ///
-    /// `outbox_has_work` influences *what* is emitted and never *when*. That is
-    /// the property FR-MSG-06 asks for: a user with a full outbox and a user
-    /// with an empty one emit at exactly the same times.
+    /// The schedule produces **exactly one deposit per [`PAD_INTERVAL_MS`]**,
+    /// always, while connected. What varies is whether it carries a message,
+    /// never its timing: `outbox_has_work` influences *what* is emitted and
+    /// never *when*. That is the property FR-MSG-06 asks for: a user with a
+    /// full outbox and a user with an empty one emit at exactly the same
+    /// times.
     pub fn poll(&mut self, now_ms: u64, outbox_has_work: bool) -> ClientResult<Action> {
         if !self.connected {
             // Disconnected: nothing is emitted, and the caller should attempt
@@ -193,19 +119,6 @@ impl Scheduler {
             self.next_emit_ms = now_ms.saturating_add(PAD_INTERVAL_MS);
         }
 
-        // Never two retrievals in a row while something waits to go out. The
-        // relay already tells a real deposit from padding by its frame type,
-        // so letting a deposit go first tells it nothing new; without this,
-        // a circuit slower than a slot spent every slot collecting.
-        let yield_to_work = self.last_was_retrieval && outbox_has_work && !self.expedited;
-        if now_ms >= self.next_retrieve_ms && !yield_to_work {
-            self.expedited = false;
-            self.next_retrieve_ms = now_ms.saturating_add(Self::draw_jitter()?);
-            self.last_was_retrieval = true;
-            return Ok(Action::Retrieve);
-        }
-        self.last_was_retrieval = false;
-
         if outbox_has_work {
             self.emitted_payload += 1;
             Ok(Action::SendPayload)
@@ -215,29 +128,13 @@ impl Scheduler {
         }
     }
 
-    /// Make the next emission slot a retrieval, instead of waiting out the
-    /// jittered delay.
-    ///
-    /// For collecting a short invitation the user just opened. The slot is
-    /// still a slot: nothing is emitted off the grid (D-014), only the choice
-    /// of which frame fills the next one changes. The jitter exists so a relay
-    /// cannot pair a deposit with the collection that followed it; this
-    /// collection follows the user's own tap, and the deposit it collects was
-    /// made by someone else at some earlier time, so there is no pairing for
-    /// jitter to hide. Retrievals after this one go back to the jittered
-    /// schedule.
-    pub fn request_retrieval_next_slot(&mut self) {
-        self.next_retrieve_ms = 0;
-        self.expedited = true;
-    }
-
     /// How many payload records have been emitted.
     #[must_use]
     pub fn payload_count(&self) -> u64 {
         self.emitted_payload
     }
 
-    /// How many dummy records have been emitted.
+    /// How many cover records have been emitted.
     #[must_use]
     pub fn padding_count(&self) -> u64 {
         self.emitted_padding
@@ -278,7 +175,7 @@ mod tests {
                 // Every non-Wait action is one frame on the wire, and the
                 // grid must be identical whether or not there is work.
                 match s.poll(t, has_work).unwrap() {
-                    Action::SendPayload | Action::SendPadding | Action::Retrieve => times.push(t),
+                    Action::SendPayload | Action::SendPadding => times.push(t),
                     Action::Wait(_) => {}
                 }
                 t += 100;
@@ -293,40 +190,8 @@ mod tests {
         );
         assert!(
             busy.len() >= 11,
-            "expected ~12 frames in 60s, got {}",
+            "expected ~60 frames in 60s, got {}",
             busy.len()
-        );
-    }
-
-    #[test]
-    fn an_expedited_retrieval_still_lands_on_the_grid() {
-        let mut s = Scheduler::new(0).unwrap();
-        s.set_connected(true, 0);
-        // Run until a retrieval has happened, so the next one is a full jitter
-        // away, then ask for it early.
-        let mut t = 0u64;
-        while s.poll(t, false).unwrap() != Action::Retrieve {
-            t += PAD_INTERVAL_MS;
-        }
-        t += PAD_INTERVAL_MS;
-        s.request_retrieval_next_slot();
-        let mut first_frame = None;
-        while first_frame.is_none() {
-            match s.poll(t, true).unwrap() {
-                Action::Wait(_) => t += 1,
-                action => first_frame = Some((t, action)),
-            }
-        }
-        let (at, action) = first_frame.unwrap();
-        assert_eq!(
-            action,
-            Action::Retrieve,
-            "the very next frame is the retrieval"
-        );
-        assert_eq!(
-            at % PAD_INTERVAL_MS,
-            0,
-            "and it occupies a slot, not its own moment"
         );
     }
 
@@ -355,7 +220,6 @@ mod tests {
     fn payload_is_emitted_when_the_outbox_has_work() {
         let mut s = Scheduler::new(0).unwrap();
         s.set_connected(true, 0);
-        // A slot may be claimed by the jittered retrieval; drive several.
         let mut t = 0u64;
         while s.payload_count() == 0 && t < 200_000 {
             let _ = s.poll(t, true).unwrap();
@@ -373,53 +237,6 @@ mod tests {
             s.padding_count() > before,
             "an empty outbox must emit cover traffic"
         );
-    }
-
-    #[test]
-    fn retrieval_is_jittered_across_several_slots() {
-        // Quantised to the emission grid (see the module docs), so the
-        // observable values are multiples of PAD_INTERVAL_MS. What must hold is
-        // that several distinct slots occur, not that the raw delay is
-        // continuous.
-        let mut slots = std::collections::BTreeSet::new();
-        for _ in 0..60 {
-            let mut s = Scheduler::new(0).unwrap();
-            s.set_connected(true, 0);
-            let mut t = 0u64;
-            while t <= 120_000 {
-                if matches!(s.poll(t, false).unwrap(), Action::Retrieve) {
-                    slots.insert(t);
-                    break;
-                }
-                t += 100;
-            }
-        }
-        assert!(
-            slots.len() >= 4,
-            "retrieval must land in several distinct slots; saw {slots:?}"
-        );
-        for slot in &slots {
-            assert_eq!(
-                slot % PAD_INTERVAL_MS,
-                0,
-                "a retrieval must occupy a scheduled slot, never its own"
-            );
-        }
-    }
-
-    #[test]
-    fn retrieval_never_creates_an_off_grid_frame() {
-        // The property that quantisation buys: no frame ever appears at a time
-        // the constant-rate grid would not have produced one.
-        let mut s = Scheduler::new(0).unwrap();
-        s.set_connected(true, 0);
-        let mut t = 0u64;
-        while t < 300_000 {
-            if !matches!(s.poll(t, false).unwrap(), Action::Wait(_)) {
-                assert_eq!(t % PAD_INTERVAL_MS, 0, "off-grid frame at {t}");
-            }
-            t += 100;
-        }
     }
 
     #[test]
@@ -455,8 +272,7 @@ mod tests {
         s.set_connected(false, 1000);
         s.set_connected(true, 50_000);
         // The first frame after reconnecting is immediate, not at an offset
-        // that would leak how long the app was away. Which *kind* of frame it
-        // is depends on the jittered retrieval schedule and does not matter.
+        // that would leak how long the app was away.
         assert!(!matches!(s.poll(50_000, false).unwrap(), Action::Wait(_)));
     }
 
@@ -482,23 +298,24 @@ mod tests {
     }
 
     #[test]
-    fn waiting_work_is_never_starved_by_retrievals() {
-        // A client whose every slot runs late — each one taken five slots
-        // after the last — would otherwise find a retrieval due at every one.
+    fn every_slot_is_a_deposit_on_the_grid() {
+        // Since D-048 nothing but deposits rides this stream: every slot is
+        // one, on the grid, whatever the outbox holds.
         let mut s = Scheduler::new(0).unwrap();
         s.set_connected(true, 0);
-        let mut sent = 0;
         let mut t = 0u64;
-        for _ in 0..100 {
-            if s.poll(t, true).unwrap() == Action::SendPayload {
-                sent += 1;
+        let mut frames = 0;
+        while t < 300_000 {
+            match s.poll(t, t % 7_000 < 2_000).unwrap() {
+                Action::Wait(_) => {}
+                Action::SendPayload | Action::SendPadding => {
+                    assert_eq!(t % PAD_INTERVAL_MS, 0, "off-grid frame at {t}");
+                    frames += 1;
+                }
             }
-            t += 5 * PAD_INTERVAL_MS;
+            t += 100;
         }
-        assert!(
-            sent >= 45,
-            "only {sent} of 100 slots carried the waiting work"
-        );
+        assert_eq!(frames, 300);
     }
 
     #[test]

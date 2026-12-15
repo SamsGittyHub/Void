@@ -116,6 +116,59 @@ impl BlobStore {
         }
     }
 
+    /// Write every complete blob to `w` (D-049): its id, expiry and sealed
+    /// chunks. An upload still under way is left out — its client resumes it
+    /// against the restarted relay (D-044).
+    pub fn snapshot(&self, w: &mut void_proto::wire::Writer) {
+        let complete: Vec<(&BlobId, &Blob)> =
+            self.blobs.iter().filter(|(_, b)| b.is_complete()).collect();
+        w.u32(complete.len() as u32);
+        for (id, blob) in complete {
+            w.raw(id).u64(blob.expires_at).u32(blob.chunks.len() as u32);
+            for chunk in &blob.chunks {
+                w.bytes32(chunk.as_deref().unwrap_or(&[]));
+            }
+        }
+    }
+
+    /// Read back what [`BlobStore::snapshot`] wrote, dropping expired blobs
+    /// and stopping at the capacity.
+    pub fn restore(&mut self, r: &mut void_proto::wire::Reader, now: u64) -> RelayResult<usize> {
+        let bad = |_| RelayError::Malformed;
+        let n = r.u32().map_err(bad)?;
+        let mut kept = 0;
+        for _ in 0..n {
+            let id: BlobId = r.array::<16>().map_err(bad)?;
+            let expires_at = r.u64().map_err(bad)?;
+            let count = r.u32().map_err(bad)?;
+            if count == 0 || count > self.config.max_chunks {
+                return Err(RelayError::Malformed);
+            }
+            let mut chunks = Vec::with_capacity(count as usize);
+            let mut bytes = 0usize;
+            for _ in 0..count {
+                let chunk = r.bytes32_max(64 * 1024).map_err(bad)?;
+                bytes += chunk.len();
+                chunks.push(Some(chunk.to_vec().into_boxed_slice()));
+            }
+            if expires_at <= now || self.held_bytes + bytes > self.config.capacity_bytes {
+                continue;
+            }
+            self.held_bytes += bytes;
+            self.blobs.insert(
+                id,
+                Blob {
+                    chunks,
+                    present: count,
+                    finish_by: expires_at,
+                    expires_at,
+                },
+            );
+            kept += 1;
+        }
+        Ok(kept)
+    }
+
     /// Store chunk `index` of the blob `token` names, which has `count` chunks.
     ///
     /// The first put names the count; every later one must agree. Putting the

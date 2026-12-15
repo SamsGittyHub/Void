@@ -69,6 +69,8 @@ struct Avatar: View {
     let name: String
     let fingerprint: Data
     var size: CGFloat = 44
+    /// Their profile picture, if they shared one (D-042).
+    @ObservedObject var pictures = ProfilePictures.shared
 
     private var initials: String {
         let words = name.split(separator: " ").prefix(2)
@@ -78,15 +80,23 @@ struct Avatar: View {
 
     var body: some View {
         ZStack {
-            Circle()
-                .fill(
-                    LinearGradient(
-                        colors: Theme.avatarColors(for: fingerprint),
-                        startPoint: .topLeading, endPoint: .bottomTrailing))
-            Text(initials)
-                .font(.system(size: size * 0.38, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white)
-                .minimumScaleFactor(0.5)
+            if let picture = pictures.images[fingerprint] {
+                Image(uiImage: picture)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+            } else {
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: Theme.avatarColors(for: fingerprint),
+                            startPoint: .topLeading, endPoint: .bottomTrailing))
+                Text(initials)
+                    .font(.system(size: size * 0.38, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .minimumScaleFactor(0.5)
+            }
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)

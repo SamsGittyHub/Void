@@ -246,6 +246,7 @@ private struct ConversationRow: View {
 
 struct ConversationView: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
     let fingerprint: Data
 
     @State private var draft = ""
@@ -260,6 +261,10 @@ struct ConversationView: View {
     @State private var viewingImage: ViewedImage?
     @State private var viewingFile: AttachmentInfo?
     @State private var showingGroup = false
+    @State private var showingCamera = false
+    @State private var captured: CameraPicker.Captured?
+    @StateObject private var recorder = VoiceRecorder()
+    @ObservedObject private var pictures = ProfilePictures.shared
     @FocusState private var composing: Bool
 
     private struct OutgoingChoice: Identifiable {
@@ -342,6 +347,9 @@ struct ConversationView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(name). \(subtitle). \(group == nil ? "Contact details" : "Group details")")
+                // Whether their profile picture is showing — for VoiceOver,
+                // which cannot see the avatar, and for the end-to-end tests.
+                .accessibilityValue(pictures.images[fingerprint] == nil ? "" : "has photo")
                 .accessibilityIdentifier("conversationTitle")
             }
             ToolbarItemGroup(placement: .primaryAction) {
@@ -395,6 +403,19 @@ struct ConversationView: View {
         .sheet(isPresented: $showingDetails) {
             ContactDetails(
                 name: name, fingerprint: fingerprint, trust: trust,
+                timer: conversation?.timer ?? .off,
+                needsReconnecting: conversation?.needsReconnecting ?? false,
+                onSetTimer: { state.setDisappearingTimer($0, for: fingerprint) },
+                onRemove: { deleteHistory in
+                    showingDetails = false
+                    state.removeContact(fingerprint, deleteHistory: deleteHistory)
+                    dismiss()
+                },
+                onBlock: { deleteHistory in
+                    showingDetails = false
+                    state.blockContact(fingerprint, deleteHistory: deleteHistory)
+                    dismiss()
+                },
                 onCompare: {
                     showingDetails = false
                     showingVerification = true
@@ -407,11 +428,23 @@ struct ConversationView: View {
             )
             .presentationDetents([.medium, .large])
         }
-        .photosPicker(isPresented: $showingPhotos, selection: $photoItem, matching: .images)
+        .photosPicker(
+            isPresented: $showingPhotos, selection: $photoItem, matching: .any(of: [.images, .videos])
+        )
         .onChange(of: photoItem) { item in
             guard let item else { return }
             photoItem = nil
             Task {
+                if item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) }) {
+                    guard let movie = try? await item.loadTransferable(type: PickedMovie.self),
+                        let file = await OutgoingMedia.prepareVideo(movie.url, deleteSource: true)
+                    else {
+                        state.lastError = "That video couldn't be read."
+                        return
+                    }
+                    outgoing = OutgoingChoice(file: file, isPhoto: false)
+                    return
+                }
                 guard let data = try? await item.loadTransferable(type: Data.self),
                     let file = OutgoingMedia.preparePhoto(data)
                 else {
@@ -438,6 +471,13 @@ struct ConversationView: View {
             )
             .presentationDetents([.medium, .large])
         }
+        // The camera hands back what it took; it is prepared once the camera
+        // has gone, so the send sheet is not presented over a closing cover.
+        .fullScreenCover(isPresented: $showingCamera, onDismiss: prepareCaptured) {
+            CameraPicker { captured = $0 }
+                .ignoresSafeArea()
+        }
+        .onDisappear { recorder.cancel() }
         .fullScreenCover(item: $viewingImage) { viewed in
             ImageViewer(attachment: viewed.attachment, image: viewed.image)
         }
@@ -497,11 +537,123 @@ struct ConversationView: View {
 
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 10) {
+            if recorder.isRecording {
+                recordingBar
+            } else {
+                writingBar
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    /// While a voice message records: throw it away, how long so far, send.
+    private var recordingBar: some View {
+        Group {
+            Button {
+                recorder.cancel()
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Theme.danger)
+                    .frame(width: 36, height: 36)
+            }
+            .accessibilityLabel("Discard the recording")
+            .accessibilityIdentifier("discardVoiceButton")
+
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(Theme.danger)
+                    .frame(width: 9, height: 9)
+                    .opacity(0.4 + recorder.level * 0.6)
+                Text(ClockText.clock(recorder.elapsed))
+                    .font(.body.monospacedDigit())
+                GeometryReader { geometry in
+                    Capsule()
+                        .fill(Theme.danger.opacity(0.35))
+                        .frame(width: max(6, geometry.size.width * recorder.level), height: 6)
+                        .frame(maxHeight: .infinity)
+                        .animation(.easeOut(duration: 0.1), value: recorder.level)
+                }
+                .frame(height: 20)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Color(.secondarySystemBackground)))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Recording a voice message, \(ClockText.clock(recorder.elapsed))")
+
+            Button(action: sendRecording) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(Theme.outgoing))
+            }
+            .accessibilityLabel("Send the voice message")
+            .accessibilityIdentifier("sendVoiceButton")
+        }
+    }
+
+    private func startRecording() {
+        guard state.activeCall == nil else {
+            state.lastError = "You can record a voice message once the call ends."
+            return
+        }
+        composing = false
+        VoicePlayback.shared.stop()
+        recorder.start()
+    }
+
+    private func sendRecording() {
+        let to = fingerprint
+        recorder.finish { [state] recording in
+            guard let recording else { return }
+            state.sendFile(
+                AppState.OutgoingFile(url: recording.url, name: "Voice message.m4a", mime: "audio/mp4"),
+                to: to)
+        }
+    }
+
+    /// What the camera took, made ready to send: a photo re-encoded from its
+    /// pixels, a video from its frames.
+    private func prepareCaptured() {
+        guard let taken = captured else { return }
+        captured = nil
+        Task {
+            switch taken {
+            case .photo(let image):
+                guard let data = image.cameraJPEG, let file = OutgoingMedia.preparePhoto(data) else {
+                    state.lastError = "That photo couldn't be used."
+                    return
+                }
+                outgoing = OutgoingChoice(file: file, isPhoto: true)
+            case .video(let url):
+                guard let file = await OutgoingMedia.prepareVideo(url, deleteSource: true) else {
+                    state.lastError = "That video couldn't be used."
+                    return
+                }
+                outgoing = OutgoingChoice(file: file, isPhoto: false)
+            }
+        }
+    }
+
+    @ViewBuilder private var writingBar: some View {
             Menu {
+                if CameraPicker.isAvailable {
+                    Button {
+                        showingCamera = true
+                    } label: {
+                        Label("Camera", systemImage: "camera")
+                    }
+                }
                 Button {
                     showingPhotos = true
                 } label: {
-                    Label("Photo", systemImage: "photo.on.rectangle")
+                    Label("Photo or video", systemImage: "photo.on.rectangle")
                 }
                 Button {
                     showingFiles = true
@@ -538,29 +690,47 @@ struct ConversationView: View {
                         .fill(Color(.secondarySystemBackground)))
 
             let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            Button {
-                let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { return }
-                // Queued, not sent: the engine holds it until the next
-                // scheduled slot so that send timing does not reveal typing
-                // timing (FR-MSG-06).
-                state.send(to: fingerprint, text: text)
-                draft = ""
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(Circle().fill(empty ? AnyShapeStyle(Color.secondary.opacity(0.35)) : AnyShapeStyle(Theme.outgoing)))
+            if empty {
+                if CameraPicker.isAvailable {
+                    Button {
+                        showingCamera = true
+                    } label: {
+                        Image(systemName: "camera")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel("Take a photo or video")
+                    .accessibilityIdentifier("composerCameraButton")
+                }
+                Button(action: startRecording) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Circle().fill(Theme.outgoing))
+                }
+                .accessibilityLabel("Record a voice message")
+                .accessibilityIdentifier("recordVoiceButton")
+            } else {
+                Button {
+                    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return }
+                    // Queued, not sent: the engine holds it until the next
+                    // scheduled slot so that send timing does not reveal typing
+                    // timing (FR-MSG-06).
+                    state.send(to: fingerprint, text: text)
+                    draft = ""
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Circle().fill(Theme.outgoing))
+                }
+                .accessibilityLabel("Send")
+                .accessibilityIdentifier("sendButton")
             }
-            .disabled(empty)
-            .accessibilityLabel("Send")
-            .accessibilityIdentifier("sendButton")
-            .animation(.easeOut(duration: 0.15), value: empty)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.bar)
     }
 
     #if DEBUG
@@ -750,6 +920,12 @@ private struct MessageBubble: View {
                     AttachmentImageBubble(
                         message: message, attachment: attachment, fingerprint: fingerprint,
                         onOpen: onOpenImage)
+                } else if attachment.isVideo {
+                    AttachmentVideoBubble(
+                        message: message, attachment: attachment, fingerprint: fingerprint,
+                        onOpen: onOpenFile)
+                } else if attachment.isAudio {
+                    VoiceNoteBubble(message: message, attachment: attachment, fingerprint: fingerprint)
                 } else {
                     AttachmentFileBubble(
                         message: message, attachment: attachment, fingerprint: fingerprint,
@@ -861,14 +1037,29 @@ private struct ContactDetails: View {
     let name: String
     let fingerprint: Data
     let trust: TrustState
+    var timer: DisappearingTimer
+    var needsReconnecting: Bool
+    var onSetTimer: (DisappearingTimer) -> Void
+    var onRemove: (_ deleteHistory: Bool) -> Void
+    var onBlock: (_ deleteHistory: Bool) -> Void
     var onCompare: () -> Void
     var onRename: () -> Void
+
+    @State private var confirmingRemove = false
+    @State private var confirmingBlock = false
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
+                HStack {
+                    Spacer()
+                    Button("Done") { dismiss() }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 14)
+                        .accessibilityIdentifier("closeContactDetails")
+                }
                 Avatar(name: name, fingerprint: fingerprint, size: 84)
-                    .padding(.top, 28)
                 VStack(spacing: 6) {
                     Text(name).font(.title2.weight(.semibold))
                     TrustBadge(trust: trust, compact: false)
@@ -904,8 +1095,89 @@ private struct ContactDetails: View {
                 .padding(16)
                 .background(RoundedRectangle(cornerRadius: 16).fill(Color(.secondarySystemBackground)))
                 .padding(.horizontal, 24)
+
+                if needsReconnecting {
+                    Text(
+                        "Restored from your recovery file. To message them again, send them a new "
+                            + "invitation or scan theirs; your history and their security code stay as they were."
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 24)
+                } else {
+                    // FR-MSG-09: set for both people, shortest first.
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker(selection: Binding(get: { timer }, set: onSetTimer)) {
+                            ForEach(DisappearingTimer.ordered) { option in
+                                Text(option.label).tag(option)
+                            }
+                        } label: {
+                            Label("Disappearing messages", systemImage: "timer")
+                        }
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("disappearingTimerPicker")
+                        Text(
+                            timer == .off
+                                ? "New messages are kept as long as your Message history setting says."
+                                : "New messages disappear from both phones \(timer.label) after they're "
+                                    + "sent. \(name.isEmpty ? "They" : name) can see and change this."
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(RoundedRectangle(cornerRadius: 16).fill(Color(.secondarySystemBackground)))
+                    .padding(.horizontal, 24)
+                }
+
+                VStack(spacing: 10) {
+                    Button(role: .destructive) {
+                        confirmingRemove = true
+                    } label: {
+                        Label("Remove contact", systemImage: "person.badge.minus")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("removeContactButton")
+                    Button(role: .destructive) {
+                        confirmingBlock = true
+                    } label: {
+                        Label("Block", systemImage: "hand.raised")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("blockContactButton")
+                }
+                .padding(.horizontal, 24)
             }
             .padding(.bottom, 24)
+        }
+        .confirmationDialog(
+            "Remove \(name.isEmpty ? "this contact" : name)?", isPresented: $confirmingRemove,
+            titleVisibility: .visible
+        ) {
+            Button("Remove and delete messages", role: .destructive) { onRemove(true) }
+            Button("Remove, keep messages", role: .destructive) { onRemove(false) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "They won't be told. Anything they send from now on goes nowhere. To talk again, one "
+                    + "of you shares a new invitation.")
+        }
+        .confirmationDialog(
+            "Block \(name.isEmpty ? "this contact" : name)?", isPresented: $confirmingBlock,
+            titleVisibility: .visible
+        ) {
+            Button("Block and delete messages", role: .destructive) { onBlock(true) }
+            Button("Block, keep messages", role: .destructive) { onBlock(false) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "They won't be told. They're removed, and Void refuses to connect with them again — "
+                    + "even through an invitation — until you unblock them in Security.")
         }
     }
 }

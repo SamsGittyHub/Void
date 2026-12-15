@@ -194,6 +194,11 @@ pub struct Delivery {
     pub sealed: Vec<u8>,
     /// How many records remain in the queue after this one.
     pub remaining: u32,
+    /// A fresh challenge for the same queue, when the `Collect` asked for one
+    /// (D-048): the next collection from it can then skip the `Challenge`
+    /// round trip. Absent from every other delivery, so the frame a client
+    /// from before this decodes is unchanged.
+    pub next_challenge: Option<[u8; 32]>,
 }
 
 impl Delivery {
@@ -202,6 +207,9 @@ impl Delivery {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.bytes32(&self.sealed).u32(self.remaining);
+        if let Some(c) = &self.next_challenge {
+            w.raw(c);
+        }
         w.finish()
     }
 
@@ -213,11 +221,20 @@ impl Delivery {
             .map_err(|_| RelayError::Malformed)?
             .to_vec();
         let remaining = r.u32().map_err(|_| RelayError::Malformed)?;
+        let next_challenge = if r.remaining() > 0 {
+            Some(r.array::<32>().map_err(|_| RelayError::Malformed)?)
+        } else {
+            None
+        };
         r.finish().map_err(|_| RelayError::Malformed)?;
         if !sealed.is_empty() && sealed.len() != SEALED_RECORD_SIZE {
             return Err(RelayError::Malformed);
         }
-        Ok(Delivery { sealed, remaining })
+        Ok(Delivery {
+            sealed,
+            remaining,
+            next_challenge,
+        })
     }
 }
 
@@ -300,6 +317,10 @@ pub struct Collect {
     /// The [`record_digest`] of the record received last from this queue, or
     /// all zeros.
     pub ack: [u8; 32],
+    /// Ask for the next challenge in the answer (D-048). Sent as one trailing
+    /// byte, 1, only when set, so a `Collect` without it is byte for byte the
+    /// one a relay from before this reads.
+    pub want_next_challenge: bool,
 }
 
 /// The acknowledgement that acknowledges nothing.
@@ -315,6 +336,9 @@ impl Collect {
             .raw(&self.retrieval_public)
             .raw(&self.proof)
             .raw(&self.ack);
+        if self.want_next_challenge {
+            w.u8(1);
+        }
         w.finish()
     }
 
@@ -326,6 +350,14 @@ impl Collect {
         let retrieval_public = r.array::<32>().map_err(|_| RelayError::Malformed)?;
         let proof = r.array::<64>().map_err(|_| RelayError::Malformed)?;
         let ack = r.array::<32>().map_err(|_| RelayError::Malformed)?;
+        let want_next_challenge = if r.remaining() > 0 {
+            match r.u8().map_err(|_| RelayError::Malformed)? {
+                1 => true,
+                _ => return Err(RelayError::Malformed),
+            }
+        } else {
+            false
+        };
         r.finish().map_err(|_| RelayError::Malformed)?;
         Ok(Collect {
             queue_id,
@@ -333,6 +365,7 @@ impl Collect {
             retrieval_public,
             proof,
             ack,
+            want_next_challenge,
         })
     }
 }
@@ -482,10 +515,12 @@ mod tests {
         let empty = Delivery {
             sealed: vec![],
             remaining: 0,
+            next_challenge: None,
         };
         let full = Delivery {
             sealed: vec![0u8; SEALED_RECORD_SIZE],
             remaining: 3,
+            next_challenge: Some([5u8; 32]),
         };
         let a = Frame::new(FrameType::Delivery, empty.encode())
             .encode()
@@ -501,12 +536,20 @@ mod tests {
         let d = Delivery {
             sealed: vec![9u8; SEALED_RECORD_SIZE],
             remaining: 2,
+            next_challenge: None,
         };
         assert_eq!(Delivery::decode(&d.encode()).unwrap(), d);
+        let with_next = Delivery {
+            next_challenge: Some([3u8; 32]),
+            ..d.clone()
+        };
+        assert_eq!(Delivery::decode(&with_next.encode()).unwrap(), with_next);
+        assert!(Delivery::decode(&with_next.encode()[..with_next.encode().len() - 1]).is_err());
 
         let bad = Delivery {
             sealed: vec![9u8; 10],
             remaining: 0,
+            next_challenge: None,
         };
         assert!(Delivery::decode(&bad.encode()).is_err());
     }
@@ -531,9 +574,20 @@ mod tests {
             retrieval_public: [4u8; 32],
             proof: [3u8; 64],
             ack: [5u8; 32],
+            want_next_challenge: false,
         };
         assert_eq!(Collect::decode(&c.encode()).unwrap(), c);
         assert!(Collect::decode(&c.encode()[..144]).is_err());
+        // Asking for the next challenge adds one byte; nothing else may follow.
+        let asking = Collect {
+            want_next_challenge: true,
+            ..c.clone()
+        };
+        assert_eq!(asking.encode().len(), c.encode().len() + 1);
+        assert_eq!(Collect::decode(&asking.encode()).unwrap(), asking);
+        let mut junk = c.encode();
+        junk.push(2);
+        assert!(Collect::decode(&junk).is_err());
         assert!(Retrieve::decode(&c.encode()).is_err());
         let f = Frame::new(FrameType::Collect, c.encode());
         assert_eq!(Frame::decode(&f.encode().unwrap()).unwrap(), f);

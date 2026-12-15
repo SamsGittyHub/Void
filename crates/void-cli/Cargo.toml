@@ -13,6 +13,8 @@ void-proto = { path = "../void-proto" }
 void-store = { path = "../void-store" }
 void-client = { path = "../void-client" }
 void-relay = { path = "../void-relay" }
+# The relay daemon writes its snapshot when it is told to stop (D-049).
+signal-hook = "0.4"
 
 [[bin]]
 name = "void"

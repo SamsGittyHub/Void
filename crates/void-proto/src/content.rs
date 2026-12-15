@@ -34,6 +34,8 @@ const KIND_CALL: u8 = 2;
 const KIND_ATTACHMENT: u8 = 3;
 const KIND_GROUP: u8 = 4;
 const KIND_CONFIRM: u8 = 5;
+const KIND_PROFILE: u8 = 6;
+const KIND_TIMER: u8 = 7;
 
 /// A decrypted message's contents.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -54,6 +56,16 @@ pub enum Content {
     /// both ends settle on the same one. Never shown. A client older than
     /// this kind cannot decode it and drops it, which is all it needs to do.
     Confirm,
+    /// The sender's profile picture, by reference like any file
+    /// (`crate::attachment`) — or none, when they removed it (D-042). Never
+    /// shown as a message. A client older than this kind drops it, and shows
+    /// the initial it always showed.
+    Profile(Option<Attachment>),
+    /// The conversation's disappearing-message timer, set by the sender
+    /// (D-047): a timer code, zero for off. Both ends then keep new messages
+    /// only that long. A client older than this kind drops it, and keeps
+    /// messages as its own settings say.
+    Timer(u8),
 }
 
 impl Content {
@@ -79,6 +91,20 @@ impl Content {
                 out.extend_from_slice(&message.encode());
             }
             Content::Confirm => out.push(KIND_CONFIRM),
+            Content::Timer(code) => {
+                out.push(KIND_TIMER);
+                out.push(*code);
+            }
+            Content::Profile(picture) => {
+                out.push(KIND_PROFILE);
+                match picture {
+                    Some(attachment) => {
+                        out.push(1);
+                        out.extend_from_slice(&attachment.encode());
+                    }
+                    None => out.push(0),
+                }
+            }
         }
         out
     }
@@ -100,6 +126,12 @@ impl Content {
             KIND_ATTACHMENT => Ok(Content::Attachment(Attachment::decode(body)?)),
             KIND_GROUP => Ok(Content::Group(GroupMessage::decode(body)?)),
             KIND_CONFIRM if body.is_empty() => Ok(Content::Confirm),
+            KIND_TIMER if body.len() == 1 => Ok(Content::Timer(body[0])),
+            KIND_PROFILE => match body.split_first() {
+                Some((0, [])) => Ok(Content::Profile(None)),
+                Some((1, rest)) => Ok(Content::Profile(Some(Attachment::decode(rest)?))),
+                _ => Err(ProtoError::Malformed),
+            },
             _ => Err(ProtoError::Malformed),
         }
     }
@@ -127,6 +159,17 @@ mod tests {
         assert_eq!(Content::Confirm.encode(), [KIND_CONFIRM].to_vec());
         assert_eq!(Content::decode(&[KIND_CONFIRM]).unwrap(), Content::Confirm);
         assert!(Content::decode(&[KIND_CONFIRM, 0]).is_err());
+    }
+
+    #[test]
+    fn a_timer_is_one_code_byte() {
+        for code in 0u8..=4 {
+            let c = Content::Timer(code);
+            assert_eq!(c.encode(), [KIND_TIMER, code].to_vec());
+            assert_eq!(Content::decode(&c.encode()).unwrap(), c);
+        }
+        assert!(Content::decode(&[KIND_TIMER]).is_err());
+        assert!(Content::decode(&[KIND_TIMER, 1, 2]).is_err());
     }
 
     #[test]
@@ -169,6 +212,22 @@ mod tests {
         let decoded = Content::decode(&c.encode()).unwrap();
         assert_eq!(decoded, c);
         assert!(matches!(decoded, Content::Attachment(_)));
+    }
+
+    #[test]
+    fn a_profile_picture_or_its_removal_roundtrips() {
+        use crate::attachment::{Attachment, AttachmentSecrets};
+        let secrets = AttachmentSecrets::generate().unwrap();
+        let a =
+            Attachment::new(&secrets, 20_000, "profile.jpg", "image/jpeg", 512, 512, "").unwrap();
+        let set = Content::Profile(Some(a));
+        assert_eq!(Content::decode(&set.encode()).unwrap(), set);
+        let removed = Content::Profile(None);
+        assert_eq!(removed.encode(), [KIND_PROFILE, 0].to_vec());
+        assert_eq!(Content::decode(&removed.encode()).unwrap(), removed);
+        assert!(Content::decode(&[KIND_PROFILE]).is_err());
+        assert!(Content::decode(&[KIND_PROFILE, 0, 0]).is_err());
+        assert!(Content::decode(&[KIND_PROFILE, 2]).is_err());
     }
 
     #[test]

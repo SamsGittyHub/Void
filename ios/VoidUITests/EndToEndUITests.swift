@@ -16,6 +16,9 @@
 //      E2E_MODE    "qr" (the default): Bea scans Ada's code, in person, both
 //                  phones staying in Void; "link": Ada sends the link from
 //                  another app, Bea pastes it, both leaving Void for a minute
+//      E2E_HEADLESS_AUDIO  "1": calls run without the Mac's audio hardware —
+//                  for a Mac with no microphone, where starting one stalls
+//                  the app for up to a minute (CallAudio.swift)
 //
 //  The Simulator has no camera either, so in "qr" mode Ada's run saves a
 //  screenshot of the code on her screen and Bea's scanner reads that picture,
@@ -39,6 +42,7 @@ final class EndToEndUITests: XCTestCase {
     private var mode = "qr"
     /// "contact": stop once a message has gone each way.
     private var stop = ""
+    private var headlessAudio = false
 
     override func setUpWithError() throws {
         let environment = ProcessInfo.processInfo.environment
@@ -50,6 +54,7 @@ final class EndToEndUITests: XCTestCase {
         run = environment["E2E_RUN"] ?? "e2e"
         mode = environment["E2E_MODE"] ?? "qr"
         stop = environment["E2E_STOP"] ?? ""
+        headlessAudio = environment["E2E_HEADLESS_AUDIO"] == "1"
         continueAfterFailure = false
         addUIInterruptionMonitor(withDescription: "Permission") { alert in
             for label in ["Allow", "OK", "Allow While Using App"] where alert.buttons[label].exists {
@@ -139,6 +144,33 @@ final class EndToEndUITests: XCTestCase {
             return
         }
 
+        // Disappearing messages (D-047): Ada sets an hour for both of them.
+        tapWhenReady(app.buttons["conversationTitle"], timeout: 10)
+        tapWhenReady(app.buttons["disappearingTimerPicker"], timeout: 10)
+        tapWhenReady(app.buttons["1 hour"].firstMatch, timeout: 10)
+        snapshot(app, "03d-ada-timer-set")
+        tapWhenReady(app.buttons["closeContactDetails"], timeout: 10)
+        XCTAssertTrue(
+            message(app, "You set disappearing messages to 1 hour.").waitForExistence(timeout: 30),
+            "Ada's history doesn't say she set a timer")
+        note("disappearing messages set to an hour")
+        post("ada-set-timer")
+
+        // Ada's profile photo (D-042): set in Security, it reaches Bea. Back
+        // to the list first: the keyboard is up, and covers the tab bar.
+        app.navigationBars.buttons["Chats"].tap()
+        tapWhenReady(app.tabBars.buttons["Security"], timeout: 10)
+        tapWhenReady(app.buttons["useTestProfilePhoto"], timeout: 15)
+        let photoStatus = app.staticTexts["profilePhotoStatus"]
+        XCTAssertTrue(
+            waitUntil(timeout: 300) { photoStatus.label.contains("Your contacts see this") },
+            "the profile photo never went out")
+        note("profile photo set")
+        snapshot(app, "04a-ada-profile-photo")
+        app.tabBars.buttons["Chats"].tap()
+        openConversation(app, "Bea")
+        post("ada-profile-set")
+
         // Bea sends a photo; it is fetched and opens.
         XCTAssertNotNil(wait(for: "bea-sent-photo", timeout: 600))
         let photo = app.descendants(matching: .any).matching(identifier: "attachmentPhoto").firstMatch
@@ -153,6 +185,15 @@ final class EndToEndUITests: XCTestCase {
         app.buttons["Done"].tap()
         note("photo received and opened")
         post("ada-got-photo")
+
+        // Bea's voice message: fetched, and it plays.
+        XCTAssertNotNil(wait(for: "bea-sent-voice", timeout: 600), "Bea never sent a voice message")
+        let play = app.buttons["voiceNotePlay"]
+        XCTAssertTrue(play.waitForExistence(timeout: 300), "the voice message never arrived")
+        play.tap()
+        sleep(2)
+        snapshot(app, "06c-ada-voice-message")
+        note("voice message received and played")
 
         // A group (D-035): Ada makes it, writes, and hears Bea's reply.
         app.navigationBars.buttons["Chats"].tap()
@@ -185,6 +226,28 @@ final class EndToEndUITests: XCTestCase {
         note("voice call stats: \(voice)")
         snapshot(app, "07-ada-voice-call")
         XCTAssertGreaterThan(voice.audioReceived + voice.silenceReceived, 50, "no media arrived")
+
+        // Back to the app with the call still going, and back to the call.
+        app.buttons["minimizeCallButton"].tap()
+        let bar = app.descendants(matching: .any)["minimizedCallBar"]
+        XCTAssertTrue(bar.waitForExistence(timeout: 10), "no call bar after leaving the call screen")
+        snapshot(app, "07a-ada-call-minimized")
+        bar.tap()
+        XCTAssertTrue(
+            app.staticTexts["callTimer"].waitForExistence(timeout: 10), "the bar didn't lead back to the call")
+        note("left the call screen and came back")
+
+        // Video, turned on in the middle of the voice call (D-041).
+        tapWhenReady(app.buttons["cameraButton"], timeout: 30)
+        // iOS 26 lists an alert's buttons twice in the accessibility tree.
+        tapWhenReady(app.alerts.buttons["Turn on camera"].firstMatch, timeout: 10)
+        XCTAssertTrue(
+            waitUntil(timeout: 90) { self.readStats(app, video: true).videoSent > 10 },
+            "no video went out after turning the camera on")
+        note("camera turned on mid-call")
+        post("ada-camera-on")
+        XCTAssertNotNil(wait(for: "bea-saw-ada-video", timeout: 240), "Bea never saw Ada's video")
+        snapshot(app, "07b-ada-voice-call-with-video")
         app.buttons["endCallButton"].tap()
         note("voice call ended")
         post("ada-voice-done")
@@ -204,6 +267,54 @@ final class EndToEndUITests: XCTestCase {
         note("video call stats: \(video)")
         snapshot(app, "11-ada-video-call")
         XCTAssertNotNil(wait(for: "bea-video-done", timeout: 300))
+
+        // Blocking (D-047): Bea goes from the list and onto the blocked list.
+        sleep(3)
+        tapWhenReady(app.buttons["conversationTitle"], timeout: 30)
+        tapWhenReady(app.buttons["blockContactButton"], timeout: 10)
+        tapWhenReady(app.buttons["Block, keep messages"].firstMatch, timeout: 10)
+        XCTAssertTrue(
+            waitUntil(timeout: 30) { app.buttons["newGroupButton"].exists },
+            "the conversation didn't close after blocking")
+        snapshot(app, "13-ada-blocked-bea")
+        tapWhenReady(app.tabBars.buttons["Security"], timeout: 10)
+        // The Security list loads its rows as they scroll into view.
+        scrollTo(app.buttons["blockedRow"], in: app)
+        tapWhenReady(app.buttons["blockedRow"], timeout: 10)
+        XCTAssertTrue(app.staticTexts["Bea"].waitForExistence(timeout: 10), "Bea isn't listed as blocked")
+        snapshot(app, "14-ada-blocked-list")
+        note("Bea blocked")
+        app.navigationBars.buttons["Security"].tap()
+
+        // A PIN (D-047), and Void asking for it on return.
+        scrollTo(app.buttons["appLockRow"], in: app)
+        tapWhenReady(app.buttons["appLockRow"], timeout: 10)
+        tapWhenReady(app.buttons["setPinButton"], timeout: 10)
+        type("2468", into: app.secureTextFields["newPinField"])
+        type("2468", into: app.secureTextFields["repeatPinField"])
+        tapWhenReady(app.buttons["savePinButton"], timeout: 10)
+        XCTAssertTrue(
+            app.buttons["Change PIN"].waitForExistence(timeout: 60), "the PIN was never set")
+        note("PIN set")
+        // Lock again as soon as Void is left, so the test need not wait.
+        tapWhenReady(app.buttons["relockPicker"], timeout: 10)
+        tapWhenReady(app.buttons["Immediately"].firstMatch, timeout: 10)
+        XCUIDevice.shared.press(.home)
+        sleep(2)
+        app.activate()
+        let pinField = app.secureTextFields["lockPinField"]
+        XCTAssertTrue(pinField.waitForExistence(timeout: 30), "Void didn't ask for the PIN on return")
+        snapshot(app, "15-ada-locked")
+        type("1357", into: pinField)
+        app.buttons["lockUnlockButton"].tap()
+        XCTAssertTrue(
+            app.staticTexts["That's not your PIN."].waitForExistence(timeout: 30), "a wrong PIN unlocked")
+        type("2468", into: pinField)
+        app.buttons["lockUnlockButton"].tap()
+        XCTAssertTrue(
+            waitUntil(timeout: 30) { !pinField.exists }, "the right PIN didn't unlock")
+        snapshot(app, "16-ada-unlocked")
+        note("PIN asked for on return, and unlocked")
         note("done")
     }
 
@@ -270,6 +381,14 @@ final class EndToEndUITests: XCTestCase {
             return
         }
 
+        // Ada set disappearing messages: Bea's history says so.
+        XCTAssertNotNil(wait(for: "ada-set-timer", timeout: 600), "Ada never set a timer")
+        XCTAssertTrue(
+            message(app, "Ada set disappearing messages to 1 hour.").waitForExistence(timeout: 300),
+            "Ada's timer never reached Bea")
+        note("Ada's disappearing-messages timer arrived")
+        snapshot(app, "04b-bea-timer-notice")
+
         // A photo, made in the app (the Simulator's library cannot be driven).
         XCTAssertNotNil(wait(for: "ada-sent", timeout: 60))
         app.buttons["attachButton"].tap()
@@ -282,6 +401,26 @@ final class EndToEndUITests: XCTestCase {
         note("photo sent")
         snapshot(app, "05-bea-photo-sent")
         post("bea-sent-photo")
+
+        // A voice message, recorded in the app.
+        tapWhenReady(app.buttons["recordVoiceButton"], timeout: 10)
+        sleep(3)
+        tapWhenReady(app.buttons["sendVoiceButton"], timeout: 10)
+        XCTAssertTrue(
+            app.buttons["voiceNotePlay"].waitForExistence(timeout: 400),
+            "the voice message never finished sending")
+        note("voice message sent")
+        snapshot(app, "05a-bea-voice-sent")
+        post("bea-sent-voice")
+
+        // Ada's profile photo arrives and shows.
+        XCTAssertNotNil(wait(for: "ada-profile-set", timeout: 900), "Ada never set a photo")
+        let title = app.buttons["conversationTitle"]
+        XCTAssertTrue(
+            waitUntil(timeout: 300) { (title.value as? String) == "has photo" },
+            "Ada's profile photo never showed")
+        note("Ada's profile photo arrived")
+        snapshot(app, "05b-bea-sees-ada-photo")
 
         // Ada's group: it appears, with her message in it, and Bea answers.
         XCTAssertNotNil(wait(for: "ada-group-sent", timeout: 900), "Ada never made the group")
@@ -307,6 +446,15 @@ final class EndToEndUITests: XCTestCase {
         tapWhenReady(app.buttons["callDisclosureContinue"], timeout: 15)
         XCTAssertTrue(app.staticTexts["callTimer"].waitForExistence(timeout: 180), "never connected")
         note("voice call connected")
+
+        // Ada turns her camera on mid-call: her picture arrives here.
+        XCTAssertNotNil(wait(for: "ada-camera-on", timeout: 400), "Ada never turned her camera on")
+        XCTAssertTrue(
+            waitUntil(timeout: 120) { self.readStats(app, video: true).videoShown > 10 },
+            "Ada's video never showed")
+        snapshot(app, "07c-bea-sees-ada-video")
+        note("saw Ada's video, turned on mid-call")
+        post("bea-saw-ada-video")
         XCTAssertNotNil(wait(for: "ada-voice-done", timeout: 300))
         XCTAssertTrue(waitUntil(timeout: 60) { !app.staticTexts["callTimer"].exists }, "the call never ended")
         note("voice call ended")
@@ -340,6 +488,9 @@ final class EndToEndUITests: XCTestCase {
             "-uiTestsSkipOnboarding", "-uiTestsAttachmentFixture",
             "-uiTestsDataSuffix", "\(run)\(name)", "-uiTestsRelay", relay,
         ]
+        if headlessAudio {
+            app.launchArguments.append("-uiTestsHeadlessAudio")
+        }
         // What the scanner reads instead of a camera (QRScanner.swift).
         app.launchEnvironment["VOID_TEST_SCAN_IMAGE"] = shared.appendingPathComponent("qr.png").path
         app.launch()
@@ -383,6 +534,17 @@ final class EndToEndUITests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 20), "no field for \(text.prefix(12))")
         field.tap()
         field.typeText(text)
+    }
+
+    /// Swipe the screen up until `element` exists — a SwiftUI list makes its
+    /// rows only as they come into view.
+    private func scrollTo(_ element: XCUIElement, in app: XCUIApplication) {
+        for _ in 0..<6 where !element.isHittable {
+            app.swipeUp()
+        }
+        for _ in 0..<8 where !element.isHittable {
+            app.swipeDown()
+        }
     }
 
     private func tapWhenReady(_ element: XCUIElement, timeout: TimeInterval) {

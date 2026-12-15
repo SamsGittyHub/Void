@@ -159,6 +159,35 @@ pub const VIDEO_SLICE_LEN: usize = 560;
 /// audio and video slice.
 pub const VIDEO_FRAME_LEN: usize = 4 + 2 + MEDIA_PAYLOAD_LEN + 2 + VIDEO_SLICE_LEN + aead::TAG_LEN;
 
+/// Flags a media frame carries in the last byte of its audio area, whenever
+/// the audio leaves that byte free (D-041).
+///
+/// A frame's audio is padded to [`MEDIA_PAYLOAD_LEN`] inside the encryption,
+/// and a receiver from before these flags reads the audio's length and
+/// ignores the padding — so a flag there is invisible to it, rather than a
+/// malformed frame. A receiver that knows them reads the byte only when the
+/// audio is shorter than the area: audio that fills it is audio.
+pub mod control {
+    /// "I understand the rest of these." Set on every frame a client that
+    /// does sends, so the other end learns it from the first one it hears.
+    pub const CAN_SWITCH: u8 = 0x01;
+    /// "This is my last frame of audio-call size: my next ones are video-call
+    /// size." The sender switches only once this frame is on its way, and the
+    /// receiver once it has opened it, so both change at the same frame.
+    pub const SWITCH_TO_VIDEO: u8 = 0x02;
+    /// "Send me a keyframe." The video lane says the same in its slices, but
+    /// an end whose own direction is still audio-sized has no slices to say
+    /// it in.
+    pub const WANTS_KEYFRAME: u8 = 0x04;
+}
+
+/// Where the control byte sits in a frame's plaintext: the last byte of the
+/// audio area.
+const CONTROL_AT: usize = 2 + MEDIA_PAYLOAD_LEN - 1;
+
+/// The longest audio that leaves the control byte free.
+pub const MAX_AUDIO_WITH_CONTROL: usize = MEDIA_PAYLOAD_LEN - 1;
+
 /// Which frame a call uses, fixed for the call by its offer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MediaMode {
@@ -517,6 +546,9 @@ pub struct MediaFrame {
     pub audio: Vec<u8>,
     /// The video slice, empty in an audio call.
     pub video: Vec<u8>,
+    /// The [`control`] flags it carried — none when its audio filled the
+    /// byte they travel in, or it came from a client that sends none.
+    pub control: u8,
 }
 
 impl Drop for MediaSealer {
@@ -618,16 +650,34 @@ impl MediaSealer {
     /// Both are length-prefixed inside the encryption and padded outside
     /// their lengths, so the wire frame is one size whatever either carries.
     pub fn seal_av(&mut self, audio: &[u8], video: &[u8]) -> Result<Vec<u8>> {
+        self.seal_frame(audio, video, 0).map(|(frame, _)| frame)
+    }
+
+    /// [`MediaSealer::seal_av`], carrying the [`control`] flags `control` if
+    /// the audio leaves room for them — at most [`MAX_AUDIO_WITH_CONTROL`]
+    /// bytes. Returns the frame and whether the flags went in it; a sender
+    /// waiting to say something that must arrive says it again on the next
+    /// frame until it does.
+    pub fn seal_frame(
+        &mut self,
+        audio: &[u8],
+        video: &[u8],
+        control: u8,
+    ) -> Result<(Vec<u8>, bool)> {
         if audio.len() > MEDIA_PAYLOAD_LEN || video.len() > self.mode.video_capacity() {
             return Err(ProtoError::Malformed);
         }
         let seq = self.next_send;
         self.next_send = seq.checked_add(1).ok_or(ProtoError::NotReady)?;
 
+        let carried = control != 0 && audio.len() <= MAX_AUDIO_WITH_CONTROL;
         let mut plaintext = Vec::with_capacity(self.mode.plaintext_len() + aead::TAG_LEN);
         plaintext.extend_from_slice(&(audio.len() as u16).to_be_bytes());
         plaintext.extend_from_slice(audio);
         plaintext.resize(2 + MEDIA_PAYLOAD_LEN, 0);
+        if carried {
+            plaintext[CONTROL_AT] = control;
+        }
         if self.mode == MediaMode::Video {
             plaintext.extend_from_slice(&(video.len() as u16).to_be_bytes());
             plaintext.extend_from_slice(video);
@@ -642,13 +692,19 @@ impl MediaSealer {
         out.extend_from_slice(&seq.to_be_bytes());
         out.extend_from_slice(&sealed);
         debug_assert_eq!(out.len(), self.mode.frame_len());
-        Ok(out)
+        Ok((out, carried))
     }
 
     /// This call's mode.
     #[must_use]
     pub fn mode(&self) -> MediaMode {
         self.mode
+    }
+
+    /// Seal frames in `mode` from the next one on (D-041): after the frame
+    /// carrying [`control::SWITCH_TO_VIDEO`] is on its way, and never before.
+    pub fn set_mode(&mut self, mode: MediaMode) {
+        self.mode = mode;
     }
 
     /// A frame of silence, for the cadence to keep running while nobody is
@@ -719,14 +775,30 @@ impl MediaOpener {
         } else {
             Vec::new()
         };
+        let control = if audio_len <= MAX_AUDIO_WITH_CONTROL {
+            plaintext[CONTROL_AT]
+        } else {
+            0
+        };
         plaintext.zeroize();
-        Ok(MediaFrame { seq, audio, video })
+        Ok(MediaFrame {
+            seq,
+            audio,
+            video,
+            control,
+        })
     }
 
     /// This call's mode.
     #[must_use]
     pub fn mode(&self) -> MediaMode {
         self.mode
+    }
+
+    /// Open frames in `mode` from the next one on (D-041): after opening the
+    /// one that carried [`control::SWITCH_TO_VIDEO`].
+    pub fn set_mode(&mut self, mode: MediaMode) {
+        self.mode = mode;
     }
 }
 
@@ -1049,5 +1121,103 @@ mod tests {
         let o = offer();
         let mut s = MediaStream::new(&o.media_secret, Role::Caller, o.call_id);
         assert!(s.seal(&[0u8; MEDIA_PAYLOAD_LEN + 1]).is_err());
+    }
+
+    #[test]
+    fn control_flags_ride_in_the_padding_and_never_cost_audio() {
+        let secret = [5u8; 32];
+        let id = [6u8; 16];
+        let (mut sealer, _) = MediaStream::new(&secret, Role::Caller, id).split();
+        let (_, mut opener) = MediaStream::new(&secret, Role::Callee, id).split();
+
+        // Room left: the flags go, and the audio is untouched.
+        let (frame, carried) = sealer
+            .seal_frame(
+                &[9u8; 60],
+                &[],
+                control::CAN_SWITCH | control::WANTS_KEYFRAME,
+            )
+            .unwrap();
+        assert!(carried);
+        assert_eq!(frame.len(), MEDIA_FRAME_LEN, "the same size on the wire");
+        let opened = opener.open_av(&frame).unwrap();
+        assert_eq!(opened.audio, vec![9u8; 60]);
+        assert_eq!(
+            opened.control,
+            control::CAN_SWITCH | control::WANTS_KEYFRAME
+        );
+
+        // Audio that fills the area is audio: no flags in it, none read out.
+        let (frame, carried) = sealer
+            .seal_frame(&[0xffu8; MEDIA_PAYLOAD_LEN], &[], control::SWITCH_TO_VIDEO)
+            .unwrap();
+        assert!(!carried, "a switch must wait for a frame with room");
+        let opened = opener.open_av(&frame).unwrap();
+        assert_eq!(opened.audio, vec![0xffu8; MEDIA_PAYLOAD_LEN]);
+        assert_eq!(opened.control, 0);
+
+        // Silence from a client that sends no flags reads as none.
+        let frame = sealer.seal_silence().unwrap();
+        assert_eq!(opener.open_av(&frame).unwrap().control, 0);
+    }
+
+    #[test]
+    fn a_receiver_from_before_the_flags_hears_the_audio_and_nothing_else() {
+        // What such a receiver does with a frame: read the audio's length and
+        // that many bytes, and ignore the rest of the area.
+        let secret = [7u8; 32];
+        let id = [8u8; 16];
+        let (mut sealer, _) = MediaStream::new(&secret, Role::Callee, id).split();
+        let keys = MediaKeys::derive(&secret, Role::Caller);
+        let (frame, _) = sealer
+            .seal_frame(b"opus bytes", &[], control::CAN_SWITCH)
+            .unwrap();
+        let seq = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        let plaintext = aead::open(
+            &keys.recv,
+            &aead::nonce_from_counter(seq as u64),
+            &id,
+            &frame[4..],
+        )
+        .unwrap();
+        let len = u16::from_be_bytes([plaintext[0], plaintext[1]]) as usize;
+        assert!(
+            len <= MEDIA_PAYLOAD_LEN,
+            "an old receiver's only check passes"
+        );
+        assert_eq!(&plaintext[2..2 + len], b"opus bytes");
+    }
+
+    #[test]
+    fn a_voice_call_switches_to_video_size_at_one_frame_both_ends_agree_on() {
+        let secret = [3u8; 32];
+        let id = [4u8; 16];
+        let (mut sealer, _) = MediaStream::new(&secret, Role::Caller, id).split();
+        let (_, mut opener) = MediaStream::new(&secret, Role::Callee, id).split();
+
+        let before = sealer.seal(b"hello").unwrap();
+        let (last, carried) = sealer
+            .seal_frame(&[], &[], control::CAN_SWITCH | control::SWITCH_TO_VIDEO)
+            .unwrap();
+        assert!(carried);
+        sealer.set_mode(MediaMode::Video);
+        let after = sealer.seal_av(b"still talking", b"a slice").unwrap();
+        assert_eq!(
+            (before.len(), last.len(), after.len()),
+            (MEDIA_FRAME_LEN, MEDIA_FRAME_LEN, VIDEO_FRAME_LEN)
+        );
+
+        assert_eq!(opener.open_av(&before).unwrap().control, 0);
+        let switching = opener.open_av(&last).unwrap();
+        assert_ne!(switching.control & control::SWITCH_TO_VIDEO, 0);
+        // Before the switch, a video-size frame is not one this end can open.
+        assert!(opener.open_av(&after).is_err());
+        let (_, mut opener) = MediaStream::new(&secret, Role::Callee, id).split();
+        opener.open_av(&before).unwrap();
+        opener.open_av(&last).unwrap();
+        opener.set_mode(MediaMode::Video);
+        let opened = opener.open_av(&after).unwrap();
+        assert_eq!(opened.audio, b"still talking".to_vec());
+        assert_eq!(opened.video, b"a slice".to_vec());
     }
 }

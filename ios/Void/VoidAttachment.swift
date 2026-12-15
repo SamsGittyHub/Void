@@ -187,6 +187,62 @@ extension VoidCore {
         return Data(buffer.array)
     }
 
+    // MARK: Profile pictures (D-042)
+
+    /// One profile picture this phone knows: whose, the attachment that holds
+    /// it, and whether its sealed copy is here yet.
+    struct ProfilePicture: Equatable {
+        let owner: Data
+        let id: Data
+        let isLocal: Bool
+    }
+
+    /// This user's own fingerprint.
+    var ownFingerprint: Data {
+        var out = [UInt8](repeating: 0, count: 32)
+        _ = void_engine_own_fingerprint(handle, &out)
+        return Data(out)
+    }
+
+    /// Every profile picture this phone knows — this user's own under their
+    /// own fingerprint.
+    var profilePictures: [ProfilePicture] {
+        let buffer = CoreBuffer(void_engine_profile_pictures(handle))
+        let bytes = buffer.array
+        var pictures: [ProfilePicture] = []
+        var at = 0
+        while at + 49 <= bytes.count {
+            pictures.append(
+                ProfilePicture(
+                    owner: Data(bytes[at..<at + 32]), id: Data(bytes[at + 32..<at + 48]),
+                    isLocal: bytes[at + 48] != 0))
+            at += 49
+        }
+        return pictures
+    }
+
+    /// Set this user's picture — prepared and uploaded like any file — or
+    /// remove it with nil, and tell every contact.
+    func setProfilePicture(_ transfer: AttachmentTransfer?, now: UInt64) throws {
+        let status = void_engine_set_profile_picture(handle, transfer?.handle, now)
+        guard status.rawValue == 0 else { throw VoidError(status) }
+    }
+
+    /// Send this user's picture, if there is one, to a contact just made.
+    func sendProfilePicture(to fingerprint: Data, now: UInt64) {
+        _ = fingerprint.withUnsafeBytes {
+            void_engine_send_profile_picture(handle, $0.bindMemory(to: UInt8.self).baseAddress, now)
+        }
+    }
+
+    /// Contacts whose picture changed since this was last asked.
+    func takeProfileChanges() -> [Data] {
+        let bytes = CoreBuffer(void_engine_take_profile_changes(handle)).array
+        return stride(from: 0, to: bytes.count - bytes.count % 32, by: 32).map {
+            Data(bytes[$0..<$0 + 32])
+        }
+    }
+
     /// Write a file out in the clear, for a viewer or the share sheet. The
     /// caller owns `url` from then on — see `TempFiles`.
     func exportAttachment(id: Data, to url: URL) throws {

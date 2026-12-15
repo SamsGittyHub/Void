@@ -121,6 +121,8 @@ enum VoidError: Error, LocalizedError, Equatable {
     case tooLarge
     case cancelled
     case notInGroup
+    case blocked
+    case badPassphrase
 
     init(_ status: VoidStatus) {
         switch status.rawValue {
@@ -136,6 +138,8 @@ enum VoidError: Error, LocalizedError, Equatable {
         case 11: self = .tooLarge
         case 12: self = .cancelled
         case 13: self = .notInGroup
+        case 14: self = .blocked
+        case 15: self = .badPassphrase
         default: self = .failed
         }
     }
@@ -169,6 +173,10 @@ enum VoidError: Error, LocalizedError, Equatable {
             return "Cancelled."
         case .notInGroup:
             return "You're not in this group any more, or only the person who made it can do that."
+        case .blocked:
+            return "You blocked this person. Unblock them in Security first."
+        case .badPassphrase:
+            return "That passphrase doesn't open this file, or the file is damaged."
         case .badArgument, .failed, .internalError:
             return "Something went wrong. Nothing was sent."
         }
@@ -529,6 +537,8 @@ final class VoidCore: @unchecked Sendable {
             case 5: events.append(.inviteFailed(fetchId: id, reason: .invalid))
             case 6: events.append(.inviteFailed(fetchId: id, reason: .timedOut))
             case 7: events.append(.confirmed(fingerprint: fingerprint))
+            case 8: events.append(.changed(fingerprint: fingerprint))
+            case 9: events.append(.historyChanged)
             default: return events
             }
         }
@@ -697,6 +707,11 @@ final class VoidCore: @unchecked Sendable {
         let fingerprint: Data
         let trust: TrustState
         let name: String
+        /// The conversation's disappearing-message timer (D-047).
+        var timer: DisappearingTimer = .off
+        /// Restored from a recovery file and not reconnected yet: nothing
+        /// can be sent until one of you shares a new invitation (D-047).
+        var needsReconnecting = false
     }
 
     /// The contact list, for the conversation list screen.
@@ -707,7 +722,9 @@ final class VoidCore: @unchecked Sendable {
             guard let fingerprint = reader.data(32),
                 let trust = reader.u8(),
                 let nameLength = reader.u16(),
-                let name = reader.string(Int(nameLength))
+                let name = reader.string(Int(nameLength)),
+                let timer = reader.u8(),
+                let flags = reader.u8()
             else { break }
             let state: TrustState =
                 switch trust {
@@ -715,7 +732,11 @@ final class VoidCore: @unchecked Sendable {
                 case 2: .keyChanged
                 default: .unverified
                 }
-            out.append(ContactSummary(fingerprint: fingerprint, trust: state, name: name))
+            out.append(
+                ContactSummary(
+                    fingerprint: fingerprint, trust: state, name: name,
+                    timer: DisappearingTimer(rawValue: timer) ?? .off,
+                    needsReconnecting: flags & 1 != 0))
         }
         return out
     }
@@ -828,6 +849,170 @@ final class VoidCore: @unchecked Sendable {
             })
     }
 
+    // MARK: Removing and blocking (D-047)
+
+    /// Remove a contact; with `deleteHistory`, every message with them too.
+    /// They are not told.
+    func removeContact(_ fingerprint: Data, deleteHistory: Bool) throws {
+        try check(
+            fingerprint.withUnsafeBytes {
+                void_engine_remove_contact(handle, $0.bindMemory(to: UInt8.self).baseAddress, deleteHistory)
+            })
+    }
+
+    /// Remove a contact and refuse any connection from them from now on.
+    func blockContact(_ fingerprint: Data, deleteHistory: Bool, now: UInt64) throws {
+        try check(
+            fingerprint.withUnsafeBytes {
+                void_engine_block_contact(
+                    handle, $0.bindMemory(to: UInt8.self).baseAddress, deleteHistory, now)
+            })
+    }
+
+    func unblockContact(_ fingerprint: Data) throws {
+        try check(
+            fingerprint.withUnsafeBytes {
+                void_engine_unblock_contact(handle, $0.bindMemory(to: UInt8.self).baseAddress)
+            })
+    }
+
+    struct BlockedContact: Equatable, Identifiable {
+        let fingerprint: Data
+        let name: String
+        let blockedAt: Date
+        var id: Data { fingerprint }
+    }
+
+    var blockedContacts: [BlockedContact] {
+        var reader = ByteReader(CoreBuffer(void_engine_blocked_contacts(handle)).array)
+        var out: [BlockedContact] = []
+        while !reader.isAtEnd {
+            guard let fingerprint = reader.data(32),
+                let at = reader.u64(),
+                let nameLength = reader.u16(),
+                let name = reader.string(Int(nameLength))
+            else { break }
+            out.append(
+                BlockedContact(
+                    fingerprint: fingerprint, name: name,
+                    blockedAt: Date(timeIntervalSince1970: TimeInterval(at))))
+        }
+        return out
+    }
+
+    // MARK: How long messages are kept (D-047)
+
+    var retention: RetentionPolicy {
+        RetentionPolicy(code: void_engine_retention(handle)) ?? .thirtyDays
+    }
+
+    func setRetention(_ policy: RetentionPolicy, now: UInt64) throws {
+        try check(void_engine_set_retention(handle, policy.code, now))
+    }
+
+    func setDisappearingTimer(_ timer: DisappearingTimer, for fingerprint: Data, now: UInt64) throws {
+        try check(
+            fingerprint.withUnsafeBytes {
+                void_engine_set_disappearing_timer(
+                    handle, $0.bindMemory(to: UInt8.self).baseAddress, timer.rawValue, now)
+            })
+    }
+
+    // MARK: The app PIN and the duress PIN (D-047)
+
+    struct PinState: Equatable {
+        var hasPin: Bool
+        var hasDuressPin: Bool
+    }
+
+    var pinState: PinState {
+        let bits = void_engine_pin_state(handle)
+        return PinState(hasPin: bits & 1 != 0, hasDuressPin: bits & 2 != 0)
+    }
+
+    /// About a second of Argon2id: call it off the main thread.
+    func setPin(_ pin: String, duress: String?) throws {
+        let unlock = Array(pin.utf8)
+        let duressBytes = duress.map { Array($0.utf8) } ?? []
+        let status = unlock.withUnsafeBufferPointer { u in
+            duressBytes.withUnsafeBufferPointer { d in
+                void_engine_set_pin(
+                    handle, u.baseAddress, UInt(u.count), duressBytes.isEmpty ? nil : d.baseAddress,
+                    UInt(d.count))
+            }
+        }
+        try check(status)
+    }
+
+    func clearPin() throws {
+        try check(void_engine_clear_pin(handle))
+    }
+
+    enum PinCheck { case unlock, duress, wrong }
+
+    /// Classify a PIN entered at the lock screen. About a second whatever it
+    /// is; call it off the main thread.
+    func checkPin(_ pin: String) -> PinCheck {
+        let bytes = Array(pin.utf8)
+        let outcome = bytes.withUnsafeBufferPointer {
+            void_engine_check_pin(handle, $0.baseAddress, UInt($0.count))
+        }
+        switch outcome.rawValue {
+        case 0: return .unlock
+        case 1: return .duress
+        default: return .wrong
+        }
+    }
+
+    // MARK: The recovery file (D-047)
+
+    /// A passphrase-sealed recovery file. Argon2id at 256 MiB: a second or
+    /// two, off the main thread.
+    func exportRecoveryFile(passphrase: String, includeMessages: Bool) throws -> Data {
+        let pass = Array(passphrase.utf8)
+        var out = VoidBytes()
+        let status = pass.withUnsafeBufferPointer {
+            void_engine_export(handle, $0.baseAddress, UInt($0.count), includeMessages, &out)
+        }
+        let buffer = CoreBuffer(out)
+        try check(status)
+        return Data(buffer.array)
+    }
+
+    /// Replace this phone's fresh, unused Void with one restored from a
+    /// recovery file. The caller must have released its own engine for
+    /// `dataDirectory` first. Refuses (`.failed`) if that Void was used.
+    static func restore(
+        dataDirectory: URL, kek: inout [UInt8], backing: VaultBacking, archive: Data,
+        passphrase: String, nowMs: UInt64
+    ) throws -> VoidCore {
+        defer {
+            for i in kek.indices { kek[i] = 0 }
+        }
+        guard kek.count == 32 else { throw VoidError.badArgument }
+        var raw: OpaquePointer?
+        let pass = Array(passphrase.utf8)
+        let bytes = [UInt8](archive)
+        let status = dataDirectory.path.withCString { dir in
+            kek.withUnsafeBufferPointer { key in
+                bytes.withUnsafeBufferPointer { a in
+                    pass.withUnsafeBufferPointer { p in
+                        void_engine_import(
+                            dir, key.baseAddress, backing.raw, a.baseAddress, UInt(a.count),
+                            p.baseAddress, UInt(p.count), nowMs, &raw)
+                    }
+                }
+            }
+        }
+        try check(status)
+        guard let raw else { throw VoidError.failed }
+        return VoidCore(adopting: raw)
+    }
+
+    private init(adopting raw: OpaquePointer) {
+        handle = raw
+    }
+
     // MARK: Duress
 
     /// The RAM and store half of duress destruction (FR-STOR-02). The hardware
@@ -854,6 +1039,91 @@ enum ContactEvent: Equatable {
     /// A contact confirmed the session the user sends on: whoever the user
     /// connected with has them now (D-038).
     case confirmed(fingerprint: Data)
+    /// Something shown about a contact changed: they set the disappearing
+    /// timer (D-047).
+    case changed(fingerprint: Data)
+    /// Messages were deleted — expired, or a history cleared (D-047).
+    case historyChanged
+}
+
+/// How long this phone keeps messages (FR-STOR-04, D-047).
+enum RetentionPolicy: Hashable, CaseIterable {
+    case oneDay, oneWeek, thirtyDays, oneYear, forever
+
+    /// The core's code for this policy (`void_engine_set_retention`).
+    var code: UInt8 {
+        switch self {
+        case .oneDay: return 1
+        case .oneWeek: return 2
+        case .thirtyDays: return 3
+        case .oneYear: return 4
+        case .forever: return 5
+        }
+    }
+
+    init?(code: UInt8) {
+        switch code {
+        case 1: self = .oneDay
+        case 2: self = .oneWeek
+        case 3: self = .thirtyDays
+        case 4: self = .oneYear
+        case 5: self = .forever
+        default: return nil
+        }
+    }
+
+    /// FR-STOR-04: "with the shortest options presented first". The ordering is
+    /// the requirement, so it lives in the type rather than in a view that
+    /// might get reordered during a redesign.
+    static var ordered: [RetentionPolicy] {
+        [.oneDay, .oneWeek, .thirtyDays, .oneYear, .forever]
+    }
+
+    var label: String {
+        switch self {
+        case .oneDay: return "24 hours"
+        case .oneWeek: return "7 days"
+        case .thirtyDays: return "30 days"
+        case .oneYear: return "1 year"
+        case .forever: return "Keep until I delete them"
+        }
+    }
+
+    var consequence: String {
+        switch self {
+        case .forever:
+            return "Messages stay on this phone until you delete them. If your phone is taken "
+                + "while unlocked, everything is there."
+        default:
+            return "Messages are deleted from this phone automatically. Once deleted they "
+                + "cannot be recovered, by you or by anyone else."
+        }
+    }
+}
+
+/// A conversation's disappearing-message timer (FR-MSG-09, D-047). The raw
+/// values are the core's codes.
+enum DisappearingTimer: UInt8, CaseIterable, Identifiable {
+    case off = 0
+    case oneHour = 1
+    case oneDay = 2
+    case oneWeek = 3
+    case thirtyDays = 4
+
+    var id: UInt8 { rawValue }
+
+    /// Shortest first, off last — the same order as the history setting.
+    static var ordered: [DisappearingTimer] { [.oneHour, .oneDay, .oneWeek, .thirtyDays, .off] }
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .oneHour: return "1 hour"
+        case .oneDay: return "1 day"
+        case .oneWeek: return "1 week"
+        case .thirtyDays: return "30 days"
+        }
+    }
 }
 
 /// Why an invitation the user opened could not be used.

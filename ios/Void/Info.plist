@@ -47,18 +47,16 @@
 	</array>
 
 	<!-- FR-DISC-01: QR scanning for contact establishment; D-033: video
-	     calls. Asked for when the user scans a code or chooses a video call,
-	     never at launch. -->
+	     calls; photos and videos taken to send. Asked for when the user first
+	     does one of those, never at launch. -->
 	<key>NSCameraUsageDescription</key>
-	<string>Void uses the camera to scan a contact's invite code, and on video calls you
-	place or answer. Nothing is recorded or saved.</string>
+	<string>Void uses the camera to scan a contact's invite code, on video calls, and to take photos and videos you choose to send. Nothing is saved to your library.</string>
 
-	<!-- D-024: calls. Without this key iOS terminates the app the first time
-	     it touches the microphone. Asked for when the user chooses to call or
-	     answer, never at launch. -->
+	<!-- D-024: calls; voice messages. Without this key iOS terminates the app
+	     the first time it touches the microphone. Asked for when the user
+	     chooses to call, answer, or record, never at launch. -->
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Void uses the microphone only while you are on a call you placed or answered.
-	Nothing is recorded or saved.</string>
+	<string>Void uses the microphone on calls, and to record voice messages you choose to send.</string>
 
 	<!-- D-026 / FR-ID-02: the key that opens Void's data is held by the
 	     Secure Enclave and released only after Face ID, Touch ID, or the

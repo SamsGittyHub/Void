@@ -75,8 +75,8 @@ impl Progress {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    fn start(&self, total: u32) {
-        self.done.store(0, Ordering::Relaxed);
+    fn start(&self, total: u32, done: u32) {
+        self.done.store(done, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
     }
 
@@ -113,6 +113,25 @@ pub fn upload<S, F>(
     stream: &mut S,
     token: &[u8; 32],
     count: u32,
+    chunk: F,
+    progress: &Progress,
+) -> ClientResult<()>
+where
+    S: Read + Write,
+    F: FnMut(u32) -> ClientResult<Vec<u8>>,
+{
+    upload_from(stream, token, count, 0, chunk, progress)
+}
+
+/// [`upload`], carrying on from chunk `start`: every chunk before it is one
+/// the relay already acknowledged, on an earlier stream that broke. What
+/// [`Progress::done`] said when that stream broke is where to carry on from —
+/// the relay answers in order, so everything before it is parked.
+pub fn upload_from<S, F>(
+    stream: &mut S,
+    token: &[u8; 32],
+    count: u32,
+    start: u32,
     mut chunk: F,
     progress: &Progress,
 ) -> ClientResult<()>
@@ -120,9 +139,10 @@ where
     S: Read + Write,
     F: FnMut(u32) -> ClientResult<Vec<u8>>,
 {
-    progress.start(count);
-    let mut sent = 0u32;
-    let mut acked = 0u32;
+    let start = start.min(count);
+    progress.start(count, start);
+    let mut sent = start;
+    let mut acked = start;
     while acked < count {
         if progress.is_cancelled() {
             return Err(ClientError::Cancelled);
@@ -164,6 +184,25 @@ pub fn download<S, F>(
     stream: &mut S,
     token: &[u8; 32],
     count: u32,
+    sink: F,
+    progress: &Progress,
+) -> ClientResult<()>
+where
+    S: Read + Write,
+    F: FnMut(u32, &[u8]) -> ClientResult<()>,
+{
+    download_from(stream, token, count, 0, sink, progress)
+}
+
+/// [`download`], carrying on from chunk `start` — every chunk before it
+/// already fetched, on an earlier stream that broke. The chunks still to come
+/// are fetched as before, padding included, so between them the streams fetch
+/// the whole blob and tell the relay no more about its size than one would.
+pub fn download_from<S, F>(
+    stream: &mut S,
+    token: &[u8; 32],
+    count: u32,
+    start: u32,
     mut sink: F,
     progress: &Progress,
 ) -> ClientResult<()>
@@ -171,9 +210,10 @@ where
     S: Read + Write,
     F: FnMut(u32, &[u8]) -> ClientResult<()>,
 {
-    progress.start(count);
-    let mut requested = 0u32;
-    let mut received = 0u32;
+    let start = start.min(count);
+    progress.start(count, start);
+    let mut requested = start;
+    let mut received = start;
     while received < count {
         if progress.is_cancelled() {
             return Err(ClientError::Cancelled);
@@ -377,6 +417,130 @@ mod tests {
         assert_eq!(
             relay.metrics().unwrap().blob_bytes,
             count as usize * SEALED_CHUNK_LEN
+        );
+    }
+
+    /// A stream that breaks for good after `limit` frames have been read
+    /// from it — a circuit lost partway through a transfer.
+    struct Breaks {
+        inner: Pipe,
+        reads_left: usize,
+    }
+
+    impl Read for Breaks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.reads_left == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            }
+            let take = buf.len().min(FRAME_SIZE).min(self.reads_left);
+            let n = self.inner.read(&mut buf[..take])?;
+            if n > 0 {
+                self.reads_left = self.reads_left.saturating_sub(n);
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for Breaks {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn a_transfer_whose_stream_breaks_carries_on_where_it_stopped() {
+        let relay = relay();
+        let secrets = AttachmentSecrets::generate().unwrap();
+        let blob = secrets.blob_id();
+        let count = WINDOW * 2 + 9;
+        let seal = |i: u32| {
+            seal_chunk(&secrets.key, &blob, i, count, &[i as u8; 30])
+                .map_err(|_| ClientError::Protocol)
+        };
+
+        // The first stream dies after 30 acknowledgements.
+        let progress = Progress::new();
+        let mut first = Breaks {
+            inner: connect(&relay),
+            reads_left: 30 * FRAME_SIZE,
+        };
+        let mut asked = Vec::new();
+        let failed = upload(
+            &mut first,
+            &secrets.token,
+            count,
+            |i| {
+                asked.push(i);
+                seal(i)
+            },
+            &progress,
+        );
+        assert_eq!(failed, Err(ClientError::TorUnavailable));
+        assert_eq!(progress.done(), 30, "what the relay acknowledged");
+
+        // A fresh stream picks up at the first unacknowledged chunk, and the
+        // progress carries on rather than starting again from nothing.
+        let resume = progress.done();
+        let mut sent_again = Vec::new();
+        let mut second = connect(&relay);
+        upload_from(
+            &mut second,
+            &secrets.token,
+            count,
+            resume,
+            |i| {
+                sent_again.push(i);
+                seal(i)
+            },
+            &progress,
+        )
+        .unwrap();
+        assert_eq!(sent_again.first(), Some(&30));
+        assert_eq!(sent_again.len() as u32, count - 30);
+        assert_eq!((progress.done(), progress.total()), (count, count));
+
+        // The same for the other direction: whatever arrived before the break
+        // is kept, and the rest comes on a fresh stream.
+        let fetched = Progress::new();
+        let mut got = Vec::new();
+        let mut broken = Breaks {
+            inner: connect(&relay),
+            reads_left: 41 * FRAME_SIZE,
+        };
+        let failed = download(
+            &mut broken,
+            &secrets.token,
+            count,
+            |i, _| {
+                got.push(i);
+                Ok(())
+            },
+            &fetched,
+        );
+        assert_eq!(failed, Err(ClientError::TorUnavailable));
+        assert_eq!(fetched.done(), 41);
+        let mut rest = connect(&relay);
+        download_from(
+            &mut rest,
+            &secrets.token,
+            count,
+            fetched.done(),
+            |i, sealed| {
+                open_chunk(&secrets.key, &blob, i, count, sealed)
+                    .map_err(|_| ClientError::Protocol)?;
+                got.push(i);
+                Ok(())
+            },
+            &fetched,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            (0..count).collect::<Vec<_>>(),
+            "every chunk once, in order"
         );
     }
 

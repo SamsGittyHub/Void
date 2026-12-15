@@ -11,6 +11,12 @@ struct VoidApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(Appearance.storageKey) private var appearance: Appearance = .system
 
+    init() {
+        // Before anything can be tapped: a notification that opened the app
+        // is delivered to the delegate as it launches.
+        Notifier.shared.install()
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView(box: appState)
@@ -81,10 +87,49 @@ final class AppStateBox: ObservableObject {
         }
     }
 
+    /// Replace this phone's fresh Void with one restored from a recovery file
+    /// (D-047). Returns why it failed, or nil. A wrong passphrase leaves the
+    /// fresh Void as it was, and it opens again.
+    func restore(archive: Data, passphrase: String) async -> String? {
+        guard case .ready(let state) = phase else { return "Void isn't ready yet." }
+        await state.shutDown()
+        phase = .unlocking
+        let result = await withCheckedContinuation {
+            (continuation: CheckedContinuation<Result<(VoidCore, VaultBacking, String), Error>, Never>) in
+            CoreThread.detach(name: "app.void.restore", qos: .userInitiated) {
+                let result = Result { () throws -> (VoidCore, VaultBacking, String) in
+                    var opened = try KeyVault.openOrCreate(reason: "Restore Void")
+                    let core = try VoidCore.restore(
+                        dataDirectory: AppDirectories.database(), kek: &opened.kek,
+                        backing: opened.backing, archive: archive, passphrase: passphrase,
+                        nowMs: Clock.nowMs)
+                    return (core, opened.backing, core.fingerprintWords)
+                }
+                continuation.resume(returning: result)
+            }
+        }
+        switch result {
+        case .success:
+            opened(result)
+            return nil
+        case .failure(let error):
+            unlock()
+            return (error as? VoidError) == .failed
+                ? "This Void has already been used, so it can't be replaced by a restored one."
+                : error.localizedDescription
+        }
+    }
+
     private func opened(_ result: Result<(VoidCore, VaultBacking, String), Error>) {
         switch result {
         case .success(let (core, backing, words)):
-            phase = .ready(AppState(core: core, backing: backing, fingerprintWords: words))
+            let state = AppState(core: core, backing: backing, fingerprintWords: words)
+            // The duress PIN starts Void again, empty (D-017).
+            state.onDuress = { [weak self] in self?.unlock() }
+            state.onRestore = { [weak self] archive, passphrase in
+                await self?.restore(archive: archive, passphrase: passphrase) ?? "Void isn't ready yet."
+            }
+            phase = .ready(state)
         case .failure(KeyVault.Failure.cancelled):
             phase = .locked(KeyVault.Failure.cancelled.localizedDescription)
         case .failure(VoidError.locked):
@@ -104,7 +149,12 @@ private struct RootView: View {
     var body: some View {
         switch box.phase {
         case .ready(let state):
-            MainView().environmentObject(state)
+            MainView()
+                // D-047: over everything, sheets and calls included. A view
+                // of its own, so it watches the state; this one watches only
+                // the box.
+                .overlay { LockGate() }
+                .environmentObject(state)
         case .unlocking:
             ZStack {
                 Theme.heroBackground.ignoresSafeArea()
@@ -157,17 +207,34 @@ private struct MainView: View {
                 state.finishOnboarding()
             }
         } else {
-            TabView {
+            TabView(selection: $state.selectedTab) {
                 ConversationListView()
                     .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right.fill") }
+                    .tag(MainTab.chats)
 
                 NavigationStack {
                     SecurityHomeView()
                 }
                 .tabItem { Label("Security", systemImage: "lock.shield.fill") }
+                .tag(MainTab.security)
             }
+            // A call tucked away to use the rest of the app: a bar across the
+            // top of every screen, and their picture if they have a camera on.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let call = state.activeCall, state.isCallMinimized {
+                    MinimizedCallBar(call: call, contactName: callName(call.fingerprint))
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .overlay {
+                MinimizedCallVideo()
+            }
+            .animation(.easeInOut(duration: 0.25), value: state.isCallMinimized)
             .overlay(alignment: .top) {
                 NoticeBanner(text: state.notice) { state.notice = nil }
+            }
+            .task {
+                Notifier.shared.requestAuthorizationIfNeeded()
             }
             .sheet(
                 isPresented: $state.showingNewContact,
@@ -181,7 +248,9 @@ private struct MainView: View {
             // moment, which UIKit can refuse — leaving a call with no screen.
             .fullScreenCover(
                 isPresented: Binding(
-                    get: { state.activeCall != nil || state.pendingDisclosure != nil },
+                    get: {
+                        (state.activeCall != nil && !state.isCallMinimized) || state.pendingDisclosure != nil
+                    },
                     set: { _ in }
                 )
             ) {
@@ -213,6 +282,10 @@ private struct MainView: View {
         }
     }
 
+    private func callName(_ fingerprint: Data) -> String {
+        let name = state.conversations.first { $0.id == fingerprint }?.name ?? ""
+        return name.isEmpty ? "Unnamed contact" : name
+    }
 }
 
 /// The disclosure, the incoming-call screen, and the ringing and in-call
@@ -290,7 +363,9 @@ private struct NoticeBanner: View {
                 .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
                 .padding(.top, 8)
                 .padding(.horizontal, 16)
-                .onTapGesture(perform: onDismiss)
+                // Taps go through to whatever is underneath: the line goes on
+                // its own, and must never stand between a thumb and a button.
+                .allowsHitTesting(false)
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .accessibilityAddTraits(.isStaticText)
                 .accessibilityIdentifier("noticeBanner")

@@ -12,11 +12,11 @@ protocol and infrastructure**, not a shippable product — see
 
 | Layer | State |
 |---|---|
-| `void-crypto` — primitives | Working. Classical primitives validated against published test vectors. PQC is now RustCrypto's `ml-kem`/`ml-dsa` — D-006 |
+| `void-crypto` — primitives | Working. Thin wrappers over audited crates — RustCrypto, the dalek curves, `blake3` — compared with the old hand-written code on 846,003 random cases before the swap; Argon2id fixed and checked against the reference implementation — D-006, D-045 |
 | `void-proto` — protocol | Working: identity, PQXDH handshake, hybrid ratchet, records, sealed deposits, queues, invitations, wake IDs |
 | `void-store` — storage | Working: encrypted store, key wrapping, duress destruction, retention, encrypted export |
-| `void-relay` — mailbox relay | Working: queues, TTL, rate limiting, stateless retrieval auth, content-free push |
-| `void-client` — engine | Working: transport abstraction, constant-rate scheduler, sessions, contacts, restart-survival persistence, duress destruction wired end to end |
+| `void-relay` — mailbox relay | Working: queues, TTL, rate limiting, stateless retrieval auth, content-free push, a state file that survives restarts. Deployed on Railway behind its own onion service — D-049 |
+| `void-client` — engine | Working: transport abstraction, constant-rate scheduler with cover deposits, a circuit per mailbox and a mailbox per day (D-048), sessions, contacts, blocking, timers, PIN, recovery file (D-047), restart-survival persistence, duress destruction wired end to end |
 | `void-tor` — Tor bootstrap | Working: bootstraps Arti, opens circuits, hands `TorTransport` a live stream. Also publishes and dials the ephemeral onion services calls use. Proven against the real Tor network — see below |
 | Calls | Protocol, engine, FFI, JNI, and both platform layers built. Run between two Android emulators over the live Tor network: rings in about 8 s, connects in about 6 s, ends from either side. **Never run on iOS or on a physical device, and nobody has heard a voice through it** — D-024, D-028, D-029 |
 | `void-cli` — reference client | Working. Plain TCP, loudly insecure, development only |
@@ -108,9 +108,13 @@ Claims are cheap. Each of these is enforced by a test whose name is given, and
 - **A relay cannot tell who sent one** — there is no sender field in the wire
   format at all: `the_deposit_contains_no_sender_field`
 - **A relay cannot link two of your queues from their identifiers** —
-  `the_relay_cannot_link_two_queues_of_one_user`. It can from how they are
-  collected: one client retrieves all of its queues over one circuit, in one
-  burst. See "Retrieval shape" under *Open* in `docs/DECISIONS.md`
+  `the_relay_cannot_link_two_queues_of_one_user` — **nor by the circuit that
+  collects them**: each mailbox is collected over a connection of its own, and
+  the deposit stream collects nothing —
+  `each_mailbox_is_collected_over_a_connection_of_its_own_and_the_send_stream_only_deposits`.
+  A conversation's mailbox changes every day —
+  `a_days_mailbox_is_the_same_for_both_ends_and_unlinkable_to_the_next`. A relay
+  that logs can still correlate by timing; D-048 says how much
 - **A relay cannot move a message between queues** —
   `a_relay_that_moves_a_deposit_between_queues_is_detected`
 - **A relay cannot kill a conversation by redelivering an old record** —
@@ -148,7 +152,7 @@ And two things that are *not* true, stated here rather than buried:
 
 ```
 crates/
-  void-crypto   primitives — zero third-party dependencies, CI-enforced
+  void-crypto   primitives — audited crates behind Void's own API, allow-listed and pinned in CI
   void-proto    the protocol — no I/O, no sockets, pure logic
   void-store    encrypted storage, key wrapping, duress, retention, export
   void-relay    the untrusted mailbox relay

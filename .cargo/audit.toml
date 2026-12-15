@@ -1,4 +1,13 @@
 # `cargo audit`'s copy of the advisory exception in deny.toml, where the reason
 # is written out. Keep the two in step.
+#
+# One more, for `cargo audit` alone: RUSTSEC-2026-0387 (crypto-bigint 0.5).
+# That crate is in Cargo.lock only as an optional dependency of
+# elliptic-curve 0.13 (p256/p384/p521, for ssh-key-fork-arti's ECDSA keys),
+# under a feature nothing in this workspace turns on, so it is compiled into no
+# Void binary: `cargo tree -i crypto-bigint --target all` prints nothing.
+# `cargo audit` reads the lock file and lists it anyway; `cargo deny`, which
+# reads the built graph, does not see it at all, which is why deny.toml has no
+# entry for it. Drop this once Arti's ssh-key fork moves to elliptic-curve 0.14.
 [advisories]
-ignore = ["RUSTSEC-2023-0071"]
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387"]

@@ -21,15 +21,15 @@ void-crypto = { path = "../void-crypto" }
 # `onion-service-service` is what lets this crate *host* a service, not just
 # reach one. Calls need it: the caller publishes an ephemeral service and the
 # callee dials it, so media never touches the relay (D-024).
-arti-client = { version = "0.45", default-features = false, features = ["tokio", "rustls", "onion-service-client", "onion-service-service"] }
-tor-rtcompat = { version = "0.45", features = ["tokio"] }
-tor-hsservice = "0.45"
-tor-cell = "0.45"
+arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "onion-service-client", "onion-service-service"] }
+tor-rtcompat = { version = "0.49", features = ["tokio"] }
+tor-hsservice = "0.49"
+tor-cell = "0.49"
 # Already in the graph through arti-client, at this version. Named directly
 # only for `IncomingStreamRequest`, so a call's onion service can accept its
 # one port and refuse the rest the way every other service does.
-tor-proto = "0.45"
-safelog = "0.9"
+tor-proto = "0.49"
+safelog = "0.10"
 futures = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util"] }
 # rustls 0.23 needs a process-wide `CryptoProvider` installed before anything
@@ -49,7 +49,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # pinned SQLite than whatever version happens to be on the build host. This
 # is a feature-forcing dependency — void-tor's own code never calls rusqlite
 # directly — so Cargo's feature unification is what makes it take effect.
-rusqlite = { version = "=0.39.0", features = ["bundled"] }
+# 0.42 is the newest tor-dirmgr 0.49 accepts (<0.43), and the first line whose
+# bundled SQLite (libsqlite3-sys 0.40) is past RUSTSEC-2026-0459.
+rusqlite = { version = "=0.42.0", features = ["bundled"] }
 
 [dev-dependencies]
 void-relay = { path = "../void-relay" }

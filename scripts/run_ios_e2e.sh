@@ -12,7 +12,9 @@
 # E2E_MODE=link by sending the link from another app and pasting it.
 # E2E_STOP=contact ends the run once the two have exchanged a message each
 # way — the part that is about adding a contact — instead of going on to
-# files, a group and calls.
+# files, a group and calls. E2E_HEADLESS_AUDIO=1 runs the calls without the
+# Mac's audio hardware, for a Mac with no microphone of its own (a Mac mini):
+# there, starting one stalls the app until CoreAudio gives up on it.
 #
 # Each run starts both sides from new identities, and leaves what it saw in
 # .e2e/<run>/ (gitignored): each side's log, its screenshots, and the
@@ -39,12 +41,18 @@ case "${1:-}" in
     ;;
 esac
 
-# The relay: the development one, started if it is not already running.
-running() { [ -f ".dev-relay/$1.pid" ] && kill -0 "$(cat ".dev-relay/$1.pid")" 2>/dev/null; }
-if ! running relayd || ! running tor; then
-  scripts/run_dev_relay.sh
+# The relay: VOID_E2E_RELAY's onion address if set — a relay under test, or
+# the deployed one — or else the development one, started if it is not
+# already running.
+if [ -n "${VOID_E2E_RELAY:-}" ]; then
+  RELAY="${VOID_E2E_RELAY%:9443}"
+else
+  running() { [ -f ".dev-relay/$1.pid" ] && kill -0 "$(cat ".dev-relay/$1.pid")" 2>/dev/null; }
+  if ! running relayd || ! running tor; then
+    scripts/run_dev_relay.sh
+  fi
+  RELAY="$(scripts/run_dev_relay.sh address)"
 fi
-RELAY="$(scripts/run_dev_relay.sh address)"
 
 # The two Simulators.
 simulator() {
@@ -95,6 +103,7 @@ side() {
   local name="$1" id="$2" test="$3"
   TEST_RUNNER_E2E_DIR="$OUT" TEST_RUNNER_E2E_RELAY="$RELAY" TEST_RUNNER_E2E_RUN="$RUN" \
     TEST_RUNNER_E2E_MODE="${E2E_MODE:-qr}" TEST_RUNNER_E2E_STOP="${E2E_STOP:-}" \
+    TEST_RUNNER_E2E_HEADLESS_AUDIO="${E2E_HEADLESS_AUDIO:-}" \
     xcodebuild test-without-building -xctestrun "$XCTESTRUN" -destination "id=$id" \
     -only-testing:"VoidUITests/EndToEndUITests/$test" \
     -resultBundlePath "$OUT/$name.xcresult" >"$OUT/$name-xcodebuild.log" 2>&1

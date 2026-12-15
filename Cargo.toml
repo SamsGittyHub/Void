@@ -46,3 +46,10 @@ panic = "unwind"
 
 [profile.test]
 overflow-checks = true
+
+# Argon2id at the sizes Void uses (64 and 256 MiB) takes most of a minute
+# unoptimised. Optimising the one crate keeps the full-size reference vectors
+# (void-crypto's argon2 tests) in every `cargo test` run instead of behind a
+# flag; it changes nothing about release builds, which are optimised anyway.
+[profile.dev.package.argon2]
+opt-level = 3

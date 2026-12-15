@@ -441,7 +441,7 @@ fn a_handshake_half_received_before_a_restart_still_completes() {
     let clock = Arc::new(Mutex::new(1_000_000u64));
 
     let mut bob_engine = persisted_bob(&path, &vault, &relay, &clock);
-    let (bundle, _) = bob_engine.create_bundle(b"relay.onion").unwrap();
+    let (bundle, intro) = bob_engine.create_bundle(b"relay.onion").unwrap();
     let mut alice = bob_like_alice(&relay, &clock);
     alice
         .start_conversation(&bundle, "Bob", "split across a restart", 1_000)
@@ -467,9 +467,10 @@ fn a_handshake_half_received_before_a_restart_still_completes() {
         t += PAD_INTERVAL_MS;
     }
     assert!(collected);
-    assert_eq!(
-        relay.metrics().unwrap().records,
-        0,
+    // Bob's own cover deposits are on the relay too (D-048); what matters is
+    // that his intro queue is empty.
+    assert!(
+        collect_raw(&relay, &intro).is_none(),
         "the relay no longer holds the half bob collected"
     );
     assert!(bob_engine.take_contact_events().is_empty());
@@ -648,6 +649,79 @@ fn an_attachment_and_its_key_survive_a_restart_at_both_ends() {
     assert_eq!(message.body, "the notes");
     let again = bob.messages_with_ids(&alice_fp).unwrap();
     assert!(again.iter().any(|(i, _)| i == id));
+
+    let _ = std::fs::remove_file(&alice_path);
+    let _ = std::fs::remove_file(&bob_path);
+}
+
+#[test]
+fn a_profile_picture_reaches_a_contact_and_survives_a_restart_at_both_ends() {
+    use void_proto::attachment::{Attachment, AttachmentSecrets};
+    let alice_path = temp_db_path("profile-alice");
+    let bob_path = temp_db_path("profile-bob");
+    let vault = SoftwareVault::from_raw([5u8; 32]);
+    let relay = relay();
+    let clock = Arc::new(Mutex::new(1_000_000u64));
+    let mut alice = persisted_bob(&alice_path, &vault, &relay, &clock);
+    let mut bob = persisted_bob(&bob_path, &vault, &relay, &clock);
+
+    let (bundle, bob_queue) = bob.create_bundle(b"relay.onion").unwrap();
+    let bob_fp = alice
+        .start_conversation(&bundle, "Bob", "hi", 1_000_000)
+        .unwrap();
+    let t = drain(&mut alice, 0, 40);
+    let initial = collect_raw(&relay, &bob_queue).unwrap();
+    let (alice_fp, _) = bob
+        .accept_conversation(bundle.queue.queue_id, &initial, 1_000_000)
+        .unwrap();
+
+    let secrets = AttachmentSecrets::generate().unwrap();
+    let picture =
+        Attachment::new(&secrets, 30_000, "profile.jpg", "image/jpeg", 512, 512, "").unwrap();
+    let blob = picture.blob_id();
+    alice
+        .set_profile_picture(Some(picture.clone()), 1_000_100)
+        .unwrap();
+    alice.send(&bob_fp, "new picture", 1_000_101).unwrap();
+    let t = drain(&mut alice, t, 40);
+    let (t, got) = pump(&mut bob, t, 40);
+    assert_eq!(
+        got,
+        vec!["new picture".to_string()],
+        "the picture is not a message"
+    );
+    assert_eq!(bob.take_profile_changes(), vec![alice_fp]);
+    assert!(bob.take_profile_changes().is_empty());
+    assert_eq!(bob.profile_pictures(), vec![(alice_fp, picture.clone())]);
+    assert_eq!(bob.profile_attachment(&blob), Some(picture.clone()));
+    assert!(bob
+        .messages_with_ids(&alice_fp)
+        .unwrap()
+        .iter()
+        .all(|(_, m)| m.attachment.is_none()));
+
+    drop(alice);
+    drop(bob);
+    let mut alice = restored(&alice_path, &vault, &relay, &clock, t);
+    let mut bob = restored(&bob_path, &vault, &relay, &clock, t);
+    assert_eq!(
+        alice.profile_pictures(),
+        vec![(alice.fingerprint(), picture.clone())]
+    );
+    assert_eq!(bob.profile_pictures(), vec![(alice_fp, picture.clone())]);
+    assert_eq!(
+        bob.attachment_ids(),
+        vec![blob],
+        "the sweep keeps its sealed copy"
+    );
+
+    // Removing it reaches them too.
+    alice.set_profile_picture(None, t / 1000 + 10).unwrap();
+    let t = drain(&mut alice, t, 40);
+    let _ = pump(&mut bob, t, 40);
+    assert_eq!(bob.take_profile_changes(), vec![alice_fp]);
+    assert!(bob.profile_pictures().is_empty());
+    assert!(alice.profile_pictures().is_empty());
 
     let _ = std::fs::remove_file(&alice_path);
     let _ = std::fs::remove_file(&bob_path);

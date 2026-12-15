@@ -14,6 +14,11 @@ if ! command -v cbindgen >/dev/null 2>&1; then
 fi
 
 echo "Building void-ffi for iOS device and simulator…"
+# The C and assembly some crates compile (ring, blake3) must target the app's
+# oldest iOS (NFR-COMP-01, ios/project.yml), not the SDK's newest: otherwise
+# the linker warns that they were "built for newer iOS", and they may use
+# instructions or symbols an older iPhone lacks.
+export IPHONEOS_DEPLOYMENT_TARGET=16.0
 TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios)
 for t in "${TARGETS[@]}"; do
   rustup target add "$t" >/dev/null 2>&1 || true

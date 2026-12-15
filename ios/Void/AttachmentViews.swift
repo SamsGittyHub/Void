@@ -11,6 +11,7 @@
 //  A file sent as a file is sent as it is: Void cannot know what a PDF or a
 //  document keeps inside itself, and the sheet says that too.
 
+import AVFoundation
 import PhotosUI
 import QuickLook
 import SwiftUI
@@ -167,6 +168,191 @@ struct AttachmentImageBubble: View {
         }
         let delivery = message.isOutgoing && message.transfer == nil ? message.delivery.label : ""
         return delivery.isEmpty ? shown : "\(shown), \(delivery)"
+    }
+}
+
+/// A video: its first frame once it is here, a play mark, its progress.
+/// Opens in the system's player.
+struct AttachmentVideoBubble: View {
+    @EnvironmentObject var state: AppState
+    let message: MessageItem
+    let attachment: AttachmentInfo
+    let fingerprint: Data
+    var onOpen: (AttachmentInfo) -> Void
+
+    @State private var thumbnail: UIImage?
+
+    private var width: CGFloat { attachment.aspectRatio >= 1 ? 250 : 200 }
+
+    var body: some View {
+        ZStack {
+            if let thumbnail {
+                Image(uiImage: thumbnail)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                LinearGradient(
+                    colors: Theme.avatarColors(for: attachment.id.isEmpty ? fingerprint : attachment.id)
+                        .map { $0.opacity(0.4) },
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+            if message.transfer == nil, attachment.isLocal {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 54, height: 54)
+                    .background(Circle().fill(.black.opacity(0.45)))
+            }
+            TransferOverlay(
+                message: message, attachment: attachment, fingerprint: fingerprint, onMedia: true)
+        }
+        .frame(width: width, height: width / max(0.5, min(attachment.aspectRatio, 2)))
+        .clipped()
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if attachment.isLocal, message.transfer == nil { onOpen(attachment) }
+        }
+        .task(id: attachment.isLocal) {
+            guard attachment.isLocal, thumbnail == nil else { return }
+            thumbnail = await VideoThumbnails.shared.load(attachment, from: state)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(message.isOutgoing ? "Video you sent, \(attachment.sizeDescription)" : "Video, \(attachment.sizeDescription)")
+        .accessibilityHint(attachment.isLocal ? "Plays the video" : "")
+        .accessibilityIdentifier("attachmentVideo")
+    }
+}
+
+/// First frames of videos, made once from a copy written out for the moment
+/// and removed straight after. In memory only.
+@MainActor
+final class VideoThumbnails {
+    static let shared = VideoThumbnails()
+    private let cache = NSCache<NSData, UIImage>()
+
+    func load(_ attachment: AttachmentInfo, from state: AppState) async -> UIImage? {
+        if let image = cache.object(forKey: attachment.id as NSData) { return image }
+        guard let url = await state.exportAttachment(attachment) else { return nil }
+        defer { TempFiles.remove(url) }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 600, height: 600)
+        let frame = try? await generator.image(at: CMTime(seconds: 0.1, preferredTimescale: 600)).image
+        guard let frame else { return nil }
+        let image = UIImage(cgImage: frame)
+        cache.setObject(image, forKey: attachment.id as NSData)
+        return image
+    }
+}
+
+/// A voice message: play and pause, how far along, how long. Plays from the
+/// sealed copy's bytes in memory.
+struct VoiceNoteBubble: View {
+    @EnvironmentObject var state: AppState
+    @ObservedObject private var playback = VoicePlayback.shared
+    let message: MessageItem
+    let attachment: AttachmentInfo
+    let fingerprint: Data
+
+    private var isPlaying: Bool { playback.playing == attachment.id }
+    private var tint: Color { message.isOutgoing ? .white : Theme.accent }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if message.transfer != nil || !attachment.isLocal {
+                TransferOverlay(
+                    message: message, attachment: attachment, fingerprint: fingerprint, onMedia: false)
+                    .frame(minWidth: 40, minHeight: 40)
+            } else {
+                Button {
+                    play()
+                } label: {
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(message.isOutgoing ? Theme.accent : Color.white)
+                        .frame(width: 40, height: 40)
+                        .background(Circle().fill(message.isOutgoing ? Color.white : Theme.accent))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isPlaying ? "Pause" : "Play voice message")
+                .accessibilityIdentifier("voiceNotePlay")
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Waveform(seed: attachment.id.isEmpty ? fingerprint : attachment.id,
+                         progress: isPlaying ? playback.progress : 0, tint: tint)
+                    .frame(height: 22)
+                Text(label)
+                    .font(.caption.monospacedDigit())
+                    .opacity(0.8)
+            }
+        }
+        .foregroundStyle(message.isOutgoing ? Color.white : Color.primary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(width: 240)
+        .task(id: attachment.isLocal) {
+            guard attachment.isLocal, playback.durations[attachment.id] == nil,
+                let data = await state.attachmentData(attachment)
+            else { return }
+            playback.noteDuration(data, for: attachment.id)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(message.isOutgoing ? "Voice message you sent" : "Voice message")
+        .accessibilityValue(label)
+    }
+
+    private var label: String {
+        guard let duration = playback.durations[attachment.id] else {
+            return attachment.isLocal ? "Voice message" : "Voice message · \(attachment.sizeDescription)"
+        }
+        if isPlaying {
+            return "\(ClockText.clock(duration * playback.progress)) / \(ClockText.clock(duration))"
+        }
+        return ClockText.clock(duration)
+    }
+
+    private func play() {
+        if state.activeCall != nil {
+            state.lastError = "Voice messages play once the call ends."
+            return
+        }
+        Task {
+            guard let data = await state.attachmentData(attachment) else { return }
+            playback.toggle(attachment.id, data: data)
+        }
+    }
+}
+
+/// A row of bars that stands for a voice message — the same shape every time
+/// for the same message — filling as it plays. Not the recording's real
+/// loudness: that would have to travel with it, and say more than it needs to.
+struct Waveform: View {
+    let seed: Data
+    let progress: Double
+    let tint: Color
+
+    var body: some View {
+        GeometryReader { geometry in
+            let count = 28
+            let spacing: CGFloat = 2
+            let barWidth = max(1, (geometry.size.width - spacing * CGFloat(count - 1)) / CGFloat(count))
+            HStack(alignment: .center, spacing: spacing) {
+                ForEach(0..<count, id: \.self) { index in
+                    let filled = Double(index) / Double(count) < progress
+                    Capsule()
+                        .fill(tint.opacity(filled ? 1 : 0.4))
+                        .frame(width: barWidth, height: geometry.size.height * height(index))
+                }
+            }
+            .frame(maxHeight: .infinity)
+        }
+    }
+
+    private func height(_ index: Int) -> CGFloat {
+        let bytes = [UInt8](seed)
+        guard !bytes.isEmpty else { return 0.5 }
+        let byte = bytes[index % bytes.count] ^ UInt8(truncatingIfNeeded: index &* 37)
+        return 0.25 + CGFloat(byte % 75) / 100
     }
 }
 
@@ -472,6 +658,8 @@ struct SendAttachmentSheet: View {
     @State private var caption = ""
     @State private var image: UIImage?
 
+    private var isVideo: Bool { file.mime.hasPrefix("video/") }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -485,10 +673,12 @@ struct SendAttachmentSheet: View {
                         Text(
                             isPhoto
                                 ? "Void sends the picture only: where and when it was taken, and on what, are removed first."
-                                : "Void sends this file exactly as it is. Anything the file keeps inside itself — an author's name, edits, location — goes with it."
+                                : isVideo
+                                    ? "Void sends the video only, made again at a size Tor carries well: where it was recorded, and on what, are removed first."
+                                    : "Void sends this file exactly as it is. Anything the file keeps inside itself — an author's name, edits, location — goes with it."
                         )
                     } icon: {
-                        Image(systemName: isPhoto ? "location.slash" : "info.circle")
+                        Image(systemName: isPhoto || isVideo ? "location.slash" : "info.circle")
                     }
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -504,7 +694,7 @@ struct SendAttachmentSheet: View {
                 }
                 .padding(20)
             }
-            .navigationTitle(isPhoto ? "Send photo" : "Send file")
+            .navigationTitle(isPhoto ? "Send photo" : isVideo ? "Send video" : "Send file")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -526,7 +716,16 @@ struct SendAttachmentSheet: View {
             }
         }
         .task {
-            if isPhoto { image = UIImage(contentsOfFile: file.url.path) }
+            if isPhoto {
+                image = UIImage(contentsOfFile: file.url.path)
+            } else if isVideo {
+                let generator = AVAssetImageGenerator(asset: AVURLAsset(url: file.url))
+                generator.appliesPreferredTrackTransform = true
+                generator.maximumSize = CGSize(width: 800, height: 800)
+                if let frame = try? await generator.image(at: .zero).image {
+                    image = UIImage(cgImage: frame)
+                }
+            }
         }
     }
 
@@ -537,7 +736,16 @@ struct SendAttachmentSheet: View {
                 .scaledToFit()
                 .frame(maxHeight: 340)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .accessibilityLabel("The photo you are sending")
+                .overlay {
+                    if isVideo {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 60, height: 60)
+                            .background(Circle().fill(.black.opacity(0.45)))
+                    }
+                }
+                .accessibilityLabel(isVideo ? "The video you are sending" : "The photo you are sending")
         } else {
             let info = AttachmentInfo(
                 id: Data(), size: (try? file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize)

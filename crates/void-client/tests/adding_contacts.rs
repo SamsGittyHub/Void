@@ -26,7 +26,7 @@ use void_client::{ClientError, ClientResult};
 use void_crypto::argon2;
 use void_proto::identity::Identity;
 use void_proto::queue::QueueId;
-use void_relay::protocol::{Frame, FrameType};
+use void_relay::protocol::Frame;
 use void_relay::server::{NoPush, Relay};
 use void_relay::store::Config;
 use void_store::db::{Database, FileBackend};
@@ -72,15 +72,11 @@ struct Faults {
     /// The relay acts on the request, and its answer never comes back — the
     /// case that, before D-037, lost a collected record for good.
     lost_answers: u64,
-    /// The relay predates D-037: it refuses `Collect` and only knows
-    /// `Retrieve`, as a relay does that has not been updated yet.
-    old_relay: bool,
 }
 
 const RELIABLE: Faults = Faults {
     lost_requests: 0,
     lost_answers: 0,
-    old_relay: false,
 };
 
 struct Flaky {
@@ -97,11 +93,6 @@ impl Transport for Flaky {
     fn exchange(&mut self, request: &Frame) -> ClientResult<Frame> {
         if self.rng.chance(self.faults.lost_requests) {
             return Err(ClientError::TorUnavailable);
-        }
-        if self.faults.old_relay && request.kind == FrameType::Collect {
-            // What an old relay's listener answers a frame type it does not
-            // know.
-            return Ok(Frame::new(FrameType::Refuse, Vec::new()));
         }
         let response = self.inner.exchange(request)?;
         if self.rng.chance(self.faults.lost_answers) {
@@ -205,6 +196,8 @@ fn short_event(e: &ContactEvent) -> &'static str {
         ContactEvent::InviteReady { .. } => "invite ready",
         ContactEvent::InviteFailed { .. } => "invite failed",
         ContactEvent::Confirmed { .. } => "confirmed",
+        ContactEvent::Changed { .. } => "changed",
+        ContactEvent::HistoryChanged => "history changed",
     }
 }
 
@@ -773,7 +766,6 @@ fn many_second_codes() {
             faults: Faults {
                 lost_requests: rng.below(120),
                 lost_answers: rng.below(120),
-                old_relay: false,
             },
             cancel_and_rescan: 0,
             restart: if rng.chance(300) { rng.below(8) } else { 0 },
@@ -804,28 +796,11 @@ fn lost_answers_do_not_lose_the_invitation_or_the_handshake() {
         faults: Faults {
             lost_requests: 80,
             lost_answers: 160,
-            old_relay: false,
         },
         ..CALM
     };
     for seed in 10..14 {
         show_and_scan(seed, mess).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-    }
-}
-
-#[test]
-fn a_relay_not_yet_updated_still_works() {
-    // The app updated before the relay: it notices, and collects the old way.
-    let mess = Mess {
-        faults: Faults {
-            old_relay: true,
-            ..RELIABLE
-        },
-        ..CALM
-    };
-    for seed in 15..17 {
-        show_and_scan(seed, mess).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        scan_each_other(seed, mess, false).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
 }
 
@@ -868,7 +843,6 @@ fn scanning_each_other_with_a_phone_away_for_long_spells_still_settles() {
         faults: Faults {
             lost_requests: 40,
             lost_answers: 40,
-            old_relay: false,
         },
         pocket: 4,
         pocket_seconds: 1200,
@@ -1037,7 +1011,6 @@ fn trial(seed: u64) -> Result<(), String> {
         faults: Faults {
             lost_requests: rng.below(120),
             lost_answers: rng.below(120),
-            old_relay: false,
         },
         cancel_and_rescan: if rng.chance(300) { rng.below(60) } else { 0 },
         restart: if rng.chance(300) { rng.below(8) } else { 0 },
@@ -1079,7 +1052,6 @@ fn many_crossings() {
         faults: Faults {
             lost_requests: 60,
             lost_answers: 60,
-            old_relay: false,
         },
         pocket: 5,
         pocket_seconds: 1200,

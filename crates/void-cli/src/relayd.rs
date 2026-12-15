@@ -32,10 +32,19 @@
 //! list requires an obvious code change.
 //!
 //! One thing this daemon deliberately does not record, but an operator who
-//! modified it could: which queues one connection collects, in one burst.
-//! That groups a client's queues together, and pairing the connection that
-//! deposits into a queue with the one that collects from it is a contact edge.
-//! See "Retrieval shape" under *Open* in docs/DECISIONS.md.
+//! modified it could: when each connection deposits and collects. Since
+//! D-048 a client collects each mailbox over a circuit of its own and a
+//! conversation's mailbox changes daily, so a connection no longer gives away
+//! a client's set of mailboxes; timing still can, and D-048 says how much.
+//!
+//! ## Restarts (D-049)
+//!
+//! With `--state FILE`, what the relay holds — sealed records and finished
+//! attachments, with their expiry times, nothing else — is written to FILE
+//! every few seconds when it changed, and when the daemon is told to stop
+//! (SIGTERM, SIGINT), and read back at start. A deployment that restarts the
+//! relay (every Railway redeploy does) then loses nothing waiting to be
+//! collected.
 //!
 //! The metrics this daemon prints are aggregate counts only. There is
 //! deliberately no per-queue reporting: an operator who could watch one queue's
@@ -73,14 +82,15 @@ fn usage() -> ! {
 void-relayd — Void mailbox relay
 
 Usage:
-  void-relayd [--listen ADDR] [--ttl-days N] [--rate N]
+  void-relayd [--listen ADDR] [--state FILE] [--ttl-days N] [--rate N]
               [--blob-ttl-days N] [--blob-capacity-mb N]
 
 Options:
   --listen ADDR         Loopback address to bind (default 127.0.0.1:9443).
                         Point a Tor onion service at this; never expose it.
+  --state FILE          Keep what is waiting in FILE across restarts.
   --ttl-days N          How long an undelivered record is held (default 14).
-  --rate N              Deposits allowed per queue per hour (default 600).
+  --rate N              Deposits allowed per queue per hour (default 1200).
   --blob-ttl-days N     How long an attachment's sealed blob is held
                         (default 7).
   --blob-capacity-mb N  The most attachment data held at once, in MiB
@@ -96,11 +106,23 @@ and D-032, say what a modified relay could).
     std::process::exit(2);
 }
 
+/// Write the snapshot beside its path and rename it into place, so a crash
+/// mid-write never leaves a half-written file where the good one was.
+fn write_snapshot(relay: &Relay, path: &std::path::Path) -> std::io::Result<()> {
+    let bytes = relay
+        .snapshot()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut listen = "127.0.0.1:9443".to_string();
+    let mut state: Option<std::path::PathBuf> = None;
     let mut ttl_days = 14u64;
-    let mut rate = 600u32;
+    let mut rate = void_proto::queue::DEFAULT_DEPOSIT_RATE_PER_HOUR;
     let mut blob_ttl_days = 7u64;
     let mut blob_capacity_mb = 1024usize;
 
@@ -109,6 +131,10 @@ fn main() {
         match args[i].as_str() {
             "--listen" if i + 1 < args.len() => {
                 listen = args[i + 1].clone();
+                i += 2;
+            }
+            "--state" if i + 1 < args.len() => {
+                state = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--ttl-days" if i + 1 < args.len() => {
@@ -160,6 +186,66 @@ fn main() {
     };
 
     let relay = Arc::new(Relay::new(config, push));
+
+    if let Some(path) = &state {
+        match std::fs::read(path) {
+            Ok(bytes) => match relay.restore_snapshot(&bytes, server::now()) {
+                Ok((records, blobs)) => {
+                    eprintln!(
+                        "restored {records} records and {blobs} attachments from {}",
+                        path.display()
+                    )
+                }
+                // Never start by throwing away what may be people's messages
+                // because the file looked wrong: stop, and let whoever runs
+                // this look at it.
+                Err(e) => {
+                    eprintln!(
+                        "could not read {}: {e}; move it aside to start empty",
+                        path.display()
+                    );
+                    std::process::exit(1);
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("could not read {}: {e}", path.display());
+                std::process::exit(1);
+            }
+        }
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+            if let Err(e) = signal_hook::flag::register(signal, Arc::clone(&stopping)) {
+                eprintln!("could not watch for signal {signal}: {e}");
+                std::process::exit(1);
+            }
+        }
+        let keeper = Arc::clone(&relay);
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let mut last_written = 0u64;
+            let mut since = 0u32;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let stop = stopping.load(std::sync::atomic::Ordering::Relaxed);
+                since += 1;
+                // Every five seconds when something changed, and always on
+                // the way out.
+                let changed = keeper.changes() != last_written;
+                if stop || (changed && since >= 20) {
+                    since = 0;
+                    last_written = keeper.changes();
+                    if let Err(e) = write_snapshot(&keeper, &path) {
+                        eprintln!("could not write {}: {e}", path.display());
+                    }
+                }
+                if stop {
+                    eprintln!("stopping: state written to {}", path.display());
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
 
     // Retention sweep (FR-MSG-08) and wake-registration expiry.
     let sweeper = Arc::clone(&relay);

@@ -196,7 +196,9 @@ fn wait_for_contact(engine: &mut Engine) {
                 // side that scanned, not the one that invited.
                 ContactEvent::InviteReady { .. }
                 | ContactEvent::InviteFailed { .. }
-                | ContactEvent::Confirmed { .. } => {}
+                | ContactEvent::Confirmed { .. }
+                | ContactEvent::Changed { .. }
+                | ContactEvent::HistoryChanged => {}
             }
         }
     }

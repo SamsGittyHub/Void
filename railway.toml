@@ -1,0 +1,21 @@
+# Railway: the Void relay (D-049). See deploy/relay/.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "deploy/relay/Dockerfile"
+# Rebuild only for what goes into the relay; app and document changes do not
+# restart it.
+watchPatterns = [
+  "deploy/relay/**",
+  "crates/void-relay/**",
+  "crates/void-proto/**",
+  "crates/void-crypto/**",
+  "crates/void-cli/**",
+  "Cargo.lock",
+  "Cargo.toml",
+  "rust-toolchain.toml",
+]
+
+[deploy]
+# One relay: two copies would each hold half the mailboxes.
+numReplicas = 1
+restartPolicyType = "ALWAYS"

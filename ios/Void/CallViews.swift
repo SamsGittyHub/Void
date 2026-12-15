@@ -35,13 +35,19 @@ struct CallView: View {
     @State private var localCorner: Alignment = .topTrailing
 
     private var showsVideo: Bool {
-        call.video && call.phase == .active && state.callVideo != nil
+        call.phase == .active && state.callVideo != nil
+    }
+
+    /// Whether the camera button is offered: a video call, or a voice call
+    /// whose other end can take a switch to video (D-041).
+    private var offersCamera: Bool {
+        call.video || state.canTurnOnVideo
     }
 
     var body: some View {
         ZStack {
             Theme.callBackground.ignoresSafeArea()
-            if showsVideo, let video = state.callVideo {
+            if showsVideo, state.receivingVideo, let video = state.callVideo {
                 RemoteVideoView(video: video, quarterTurns: state.remoteRotation)
                     .ignoresSafeArea()
                     .opacity(state.remoteVideo.started && !state.remoteVideo.cameraOff ? 1 : 0)
@@ -79,7 +85,7 @@ struct CallView: View {
                 controls
             }
 
-            if showsVideo, let video = state.callVideo {
+            if showsVideo, state.sendingVideo, let video = state.callVideo {
                 LocalVideoView(video: video)
                     .frame(width: 112, height: 150)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -114,6 +120,15 @@ struct CallView: View {
             CallDetails(call: call, stats: state.callStats, video: state.videoStats)
                 .presentationDetents([.medium])
         }
+        // D-041: turning the camera on in a voice call costs what a video
+        // call costs, so it is said first, in the core's own words.
+        .alert("Turn on your camera?", isPresented: $state.askingToTurnOnVideo) {
+            Button("Turn on camera") { state.turnOnVideo() }
+                .accessibilityIdentifier("turnOnCameraConfirm")
+            Button("Not now", role: .cancel) {}
+        } message: {
+            Text(VoidCore.videoCallDisclosure)
+        }
     }
 
     private func portrait(subtitle: String) -> some View {
@@ -143,6 +158,19 @@ struct CallView: View {
 
     private var topBar: some View {
         HStack {
+            // Back to the rest of the app; the call carries on, and a bar at
+            // the top of every screen brings it back.
+            Button {
+                state.isCallMinimized = true
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(.ultraThinMaterial))
+            }
+            .accessibilityLabel("Back to chats. The call carries on.")
+            .accessibilityIdentifier("minimizeCallButton")
             Label {
                 Text(call.video ? "Video call over Tor" : "Call over Tor")
             } icon: {
@@ -178,9 +206,11 @@ struct CallView: View {
     }
 
     private var controls: some View {
-        // A video call has five controls; at full size they overflow a phone.
-        let size: CGFloat = call.video ? 54 : 64
-        return HStack(spacing: call.video ? 12 : 22) {
+        // With the camera's two controls there are five; at full size they
+        // overflow a phone.
+        let crowded = call.phase == .active && offersCamera
+        let size: CGFloat = crowded ? 54 : 64
+        return HStack(spacing: crowded ? 12 : 22) {
             if call.phase == .active {
                 // Mute, not push-to-talk: the microphone is open both ways for
                 // the whole call. Muting stops the microphone, not the emission
@@ -196,7 +226,7 @@ struct CallView: View {
                     label: "Speaker", isOn: state.isSpeaker, diameter: size
                 ) { state.isSpeaker.toggle() }
                 .accessibilityIdentifier("speakerButton")
-                if call.video {
+                if offersCamera {
                     CallControl(
                         systemImage: state.isCameraOn ? "video.fill" : "video.slash.fill",
                         label: state.isCameraOn ? "Camera" : "Camera off", isOn: !state.isCameraOn,
@@ -220,7 +250,7 @@ struct CallView: View {
             .accessibilityIdentifier("endCallButton")
         }
         .padding(.vertical, 22)
-        .padding(.horizontal, call.video ? 18 : 26)
+        .padding(.horizontal, crowded ? 18 : 26)
         .background(
             Capsule(style: .continuous)
                 .fill(.ultraThinMaterial)
@@ -312,6 +342,9 @@ struct RemoteVideoView: UIViewRepresentable {
 
     func updateUIView(_ view: RemoteVideoUIView, context: Context) {
         view.quarterTurns = quarterTurns
+        // One picture, two places it can be shown — the call screen and the
+        // small window over the app — and a layer lives in one at a time.
+        view.reclaimDisplay()
     }
 }
 
@@ -332,6 +365,105 @@ struct LocalVideoView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UIView, context: Context) {}
+}
+
+// MARK: - The call, tucked away
+
+/// A bar across the top of the app while a call goes on behind it. Tap it to
+/// go back to the call; mute and hang up without going back.
+struct MinimizedCallBar: View {
+    @EnvironmentObject var state: AppState
+    let call: CallSession
+    let contactName: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: call.video ? "video.fill" : "phone.fill")
+                .font(.footnote.weight(.bold))
+            Text(contactName)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            if call.phase == .active, let connected = call.connectedAt {
+                TimelineView(.periodic(from: connected, by: 1)) { context in
+                    Text(Format.duration(context.date.timeIntervalSince(connected)))
+                        .font(.subheadline.monospacedDigit().weight(.medium))
+                }
+            } else {
+                Text(call.phase == .ringing ? "Ringing…" : "Connecting…")
+                    .font(.subheadline)
+            }
+            if call.phase == .active {
+                Button {
+                    state.isMuted.toggle()
+                } label: {
+                    Image(systemName: state.isMuted ? "mic.slash.fill" : "mic.fill")
+                        .font(.footnote.weight(.bold))
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(.white.opacity(state.isMuted ? 0.35 : 0.18)))
+                }
+                .accessibilityLabel(state.isMuted ? "Unmute" : "Mute")
+            }
+            Button {
+                state.hangUp()
+            } label: {
+                Image(systemName: "phone.down.fill")
+                    .font(.footnote.weight(.bold))
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(Theme.danger))
+            }
+            .accessibilityLabel("End call")
+            .accessibilityIdentifier("minimizedEndCallButton")
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity)
+        .background(Theme.answer)
+        .contentShape(Rectangle())
+        .onTapGesture { state.isCallMinimized = false }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("Call with \(contactName). Tap to go back to the call.")
+        .accessibilityIdentifier("minimizedCallBar")
+    }
+}
+
+/// Their picture, small, over the app while a video call is tucked away.
+/// Drag it to another corner; tap it to go back to the call.
+struct MinimizedCallVideo: View {
+    @EnvironmentObject var state: AppState
+    @State private var corner: Alignment = .bottomTrailing
+
+    var body: some View {
+        if state.isCallMinimized, state.activeCall?.phase == .active, state.receivingVideo,
+            state.remoteVideo.started, !state.remoteVideo.cameraOff, let video = state.callVideo
+        {
+            RemoteVideoView(video: video, quarterTurns: state.remoteRotation)
+                .frame(width: 108, height: 152)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(.white.opacity(0.3), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 12, y: 6)
+                .onTapGesture { state.isCallMinimized = false }
+                .gesture(
+                    DragGesture(minimumDistance: 20).onEnded { drag in
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                            let left = drag.translation.width < 0
+                            let up = drag.translation.height < -40
+                            corner = up ? (left ? .topLeading : .topTrailing) : (left ? .bottomLeading : .bottomTrailing)
+                        }
+                    }
+                )
+                .padding(.horizontal, 14)
+                .padding(.top, 60)
+                .padding(.bottom, 64)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: corner)
+                .accessibilityLabel("Their camera. Tap to go back to the call.")
+                .accessibilityIdentifier("minimizedCallVideo")
+        }
+    }
 }
 
 // MARK: - The incoming call screen
