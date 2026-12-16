@@ -7,12 +7,11 @@ import Foundation
 
 enum RelayConfig {
     /// The relay's onion address — its public key, so knowing it is pinning it
-    /// (FR-TRANS-04). A relay for development, not a production endpoint:
-    /// there is no deployed Void relay yet. `scripts/run_dev_relay.sh` runs one
-    /// on a developer machine, and the build takes its address from the
-    /// `VOID_RELAY_ONION` build setting (ios/project.yml) through Info.plist —
-    /// configuration, not a compiled-in constant. Android's `RelayConfig`
-    /// holds the same address.
+    /// (FR-TRANS-04). The relay runs on Railway (D-049); the build takes its
+    /// address from the `VOID_RELAY_ONION` build setting (ios/project.yml)
+    /// through Info.plist — configuration, not a compiled-in constant — and
+    /// falls back to the same address here. Android's `RelayConfig` holds it
+    /// too.
     static var onionAddress: String {
         #if DEBUG
             // An end-to-end test points a debug build at the relay it started,
@@ -27,7 +26,7 @@ enum RelayConfig {
         {
             return configured
         }
-        return "viptz6o5rgzml3ky6v5oddli4kchyrhkqfgqrh44b3ijikzggh4pbmid.onion"
+        return "cs32buogi5cfmvfakpq3d5kyfrzf7kqguauzictsvtcjqfgqjrpwozyd.onion"
     }
 
     static let port: UInt16 = 9443

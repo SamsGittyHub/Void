@@ -2235,7 +2235,10 @@ new onion address generated there — the Mac mini's key stays where it is.
 - One container runs Tor and `void-relayd`; the relay listens on loopback only
   and Tor reaches out, so nothing in it accepts a connection from the internet.
 - The onion key, Tor's state and the relay's snapshot are on a Railway volume
-  at `/data`, so the address survives redeploys.
+  at `/data`, so the address survives redeploys. The address is
+  `cs32buogi5cfmvfakpq3d5kyfrzf7kqguauzictsvtcjqfgqjrpwozyd.onion`
+  (`ios/project.yml` and both apps' `RelayConfig`); the container prints it
+  at start.
 - `void-relayd --state` writes what it holds — sealed records and finished
   attachments with their expiry times, nothing else; no challenges, rate
   counters or wake identifiers — every five seconds when something changed and

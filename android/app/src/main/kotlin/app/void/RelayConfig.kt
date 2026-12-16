@@ -4,14 +4,11 @@ package app.void
  * The relay this build talks to, named in exactly one place so the Tor attach
  * call and every invitation made here cannot disagree about it.
  *
- * A relay for development, not a production endpoint — there is no deployed
- * Void relay yet. It runs as `void-relayd` on a developer machine, reachable
- * only through this onion address, and goes away when that process stops. A
- * release needs this to come from configuration, not a compiled-in constant.
- * iOS's `RelayConfig` holds the same values.
+ * The relay on Railway (D-049), reached only through this onion address, which
+ * is its public key. iOS's `RelayConfig` holds the same values.
  */
 object RelayConfig {
-    const val ONION_ADDRESS = "viptz6o5rgzml3ky6v5oddli4kchyrhkqfgqrh44b3ijikzggh4pbmid.onion"
+    const val ONION_ADDRESS = "cs32buogi5cfmvfakpq3d5kyfrzf7kqguauzictsvtcjqfgqjrpwozyd.onion"
     const val PORT = 9443
 
     /**
