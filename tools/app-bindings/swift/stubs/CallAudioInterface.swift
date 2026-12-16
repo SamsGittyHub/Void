@@ -21,7 +21,11 @@ final class CallAudio: @unchecked Sendable {
         get { false }
         set {}
     }
-    func start() throws {}
+    var isSpeaker: Bool {
+        get { false }
+        set {}
+    }
+    func start(speaker: Bool = false) throws {}
     func stop() {}
     @MainActor static func requestMicrophone(_ completion: @escaping @MainActor (Bool) -> Void) {}
 }

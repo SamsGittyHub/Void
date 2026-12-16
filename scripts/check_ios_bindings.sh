@@ -10,10 +10,11 @@
 #      and run against libvoid_ffi.so: engines, invitations, error mapping, the
 #      milliseconds guard, persistence with the right key and a wrong one.
 #   3. AppState.swift and CallAudio.swift type-check against minimal stand-ins
-#      for Combine and AVFoundation (tools/app-bindings/swift/stubs), and
-#      AppState against CallVideo's interface (CallVideo.swift needs
-#      VideoToolbox and UIKit). That checks their logic, not their use of the
-#      SDKs.
+#      for Combine, AVFoundation, UIKit and LocalAuthentication
+#      (tools/app-bindings/swift/stubs), and AppState against the interfaces
+#      of the app files it calls that need an Apple SDK: CallAudio, CallVideo,
+#      and AppInterfaces.swift for the rest. That checks their logic, not
+#      their use of the SDKs.
 #   4. Every Swift file in the app and its tests parses.
 #
 # Not covered: SwiftUI, AVFoundation, Security, or anything else that needs an
@@ -43,7 +44,7 @@ for f in VoidCore RelayConfig CoreQueue VoidCall VoidAttachment Models AppDirect
 done
 CORE=("$WORK/src/VoidCore.swift" "$WORK/src/RelayConfig.swift" "$WORK/src/CoreQueue.swift" "$WORK/src/VoidCall.swift" "$WORK/src/VoidAttachment.swift")
 
-for m in SwiftUI AVFoundation; do
+for m in SwiftUI AVFoundation UIKit LocalAuthentication; do
   (cd "$WORK/mods" && "$SWIFTC" -emit-module -parse-as-library -swift-version 5 -module-name "$m" \
     "$REPO/tools/app-bindings/swift/stubs/$m.swift" -o "$WORK/mods/$m.swiftmodule")
 done
@@ -56,7 +57,7 @@ echo "Type-checking the Swift that calls the core, against the generated header�
 echo "Type-checking AppState.swift and CallAudio.swift against stand-ins…"
 "${TYPECHECK[@]}" "${CORE[@]}" "$WORK/src/Models.swift" "$WORK/src/AppDirectories.swift" \
   "$WORK/src/AppState.swift" tools/app-bindings/swift/stubs/CallAudioInterface.swift \
-  tools/app-bindings/swift/stubs/CallVideoInterface.swift
+  tools/app-bindings/swift/stubs/CallVideoInterface.swift tools/app-bindings/swift/stubs/AppInterfaces.swift
 "${TYPECHECK[@]}" "${CORE[@]}" "$WORK/src/Models.swift" "$WORK/src/CallAudio.swift"
 
 echo "Running the Swift wrapper against the real core…"
