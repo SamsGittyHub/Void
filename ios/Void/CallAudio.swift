@@ -513,6 +513,16 @@ final class CallAudio: @unchecked Sendable {
     }
 
     private func play(_ frame: Data) {
+        #if DEBUG
+            // Headless, the player was never attached to the engine, and
+            // scheduling a buffer on it raises — which ended the app the first
+            // time a call's other end sent real audio rather than silence (an
+            // Android emulator's microphone sends a tone). Counted, not played.
+            if Self.headless {
+                lock.withLock { stats.played += 1 }
+                return
+            }
+        #endif
         let compressed = AVAudioCompressedBuffer(
             format: opusFormat, packetCapacity: 1, maximumPacketSize: max(frame.count, 1))
         frame.withUnsafeBytes { src in

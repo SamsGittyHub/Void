@@ -1,10 +1,14 @@
 package app.void
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.asImageBitmap
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,13 +21,33 @@ import kotlinx.coroutines.withContext
 /** Bootstrap progress for the Tor circuit. */
 enum class TorStatus { NOT_STARTED, BOOTSTRAPPING, CONNECTED, FAILED }
 
-/** Where the app is: one of the screens, never more than one at a time. */
-sealed class Screen {
-    data object List : Screen()
-    data class Conversation(val key: String) : Screen()
-    data class Verification(val key: String) : Screen()
-    data object NewContact : Screen()
-    data object Security : Screen()
+/** Which tab is showing — so a notification can bring the chats forward. */
+enum class MainTab { CHATS, SECURITY }
+
+/**
+ * The Tor client, shared by every engine this process opens. Arti holds a
+ * lock on its state directory, so a second client in the same process —
+ * after a restore, or the duress PIN — would fail to start; this one is kept.
+ */
+class TorBox {
+    @Volatile var handle: TorHandle? = null
+        private set
+
+    /** The client, bootstrapping it the first time. Blocks; never on the main thread. */
+    @Synchronized
+    fun bootstrap(context: Context): TorHandle {
+        handle?.let { return it }
+        val state = File(context.noBackupFilesDir, "tor-state").apply { mkdirs() }
+        val cache = File(context.cacheDir, "tor-cache").apply { mkdirs() }
+        // Owner-only: Arti refuses a state or cache directory anyone else can read.
+        for (dir in listOf(state, cache)) {
+            dir.setReadable(false, false)
+            dir.setReadable(true, true)
+            dir.setExecutable(false, false)
+            dir.setExecutable(true, true)
+        }
+        return TorHandle.bootstrap(state.absolutePath, cache.absolutePath).also { handle = it }
+    }
 }
 
 /** An invitation made on this device, as the "show my code" screen needs it. */
@@ -35,17 +59,47 @@ data class ShownInvite(
     val uploadRemaining: Int? = null,
     /** Set once someone accepts it, to the name they now have here. */
     val joinedName: String? = null,
+    /** And who they are. */
+    val joinedFingerprint: ByteArray? = null,
     val expired: Boolean = false,
 )
 
 /** An invitation the user opened, while it is collected and confirmed. */
-data class OpenedInvite(val fetchId: ByteArray, val stage: Stage) {
+data class OpenedInvite(
+    val fetchId: ByteArray,
+    val stage: Stage,
+    /** When it was opened, so the screen can say more the longer it waits. */
+    val openedAtMs: Long = System.currentTimeMillis(),
+) {
     sealed class Stage {
         data object Fetching : Stage()
         class Ready(val inviterName: String, val fingerprint: ByteArray) : Stage()
+
+        /**
+         * From someone the user is already connected with and has heard from.
+         * Connecting again is offered, not done: it is only needed when the
+         * other person does not see them.
+         */
+        class AlreadyConnected(val name: String, val fingerprint: ByteArray) : Stage()
         class Failed(val message: String) : Stage()
     }
 }
+
+/**
+ * After "Connect": the handshake leaving this phone, then the other side
+ * confirming they have it (D-038). Shown until then, so nobody puts their
+ * phone away halfway and the other person never sees them join.
+ */
+data class ConnectingContact(
+    val fingerprint: ByteArray,
+    val name: String,
+    /** Records still to leave this phone. Null until the first tick reports. */
+    val remaining: Int? = null,
+    /** The most there were, for the progress bar. */
+    val total: Int = 1,
+    /** They have the session: connected both ways. */
+    val confirmed: Boolean = false,
+)
 
 /** A file moving to or from the relay. */
 data class TransferProgress(
@@ -68,51 +122,106 @@ data class MessageItem(
     val attachment: AttachmentInfo? = null,
     /** A transfer in progress for that file, or one that failed. */
     val transfer: TransferProgress? = null,
+    /** In a group, who wrote it (for someone else's message). */
+    val author: MessageAuthor? = null,
+    /** A line about a group itself, shown centred rather than as a bubble. */
+    val isNotice: Boolean = false,
 ) {
     /** What the conversation list shows for this message. */
     val preview: String
+        get() {
+            val body = bodyPreview
+            val who = author ?: return body
+            return if (isMine) body else "${who.name}: $body"
+        }
+
+    private val bodyPreview: String
         get() {
             val file = attachment ?: return text
             val what = when {
                 file.isImage -> "Photo"
                 file.isVideo -> "Video"
+                file.isAudio -> "Voice message"
                 else -> file.name
             }
             return if (text.isEmpty()) what else "$what · $text"
         }
 }
 
-/** A file the user chose to send, already copied somewhere private. */
-data class OutgoingFile(
-    val file: File,
+/** One row of the conversation list: a contact, or a group. */
+data class ConversationSummary(
+    /** The contact's fingerprint, or the group's id. */
+    val id: ByteArray,
     val name: String,
-    val mime: String,
-    val width: Int = 0,
-    val height: Int = 0,
-    val caption: String = "",
-)
+    val trust: TrustState,
+    val lastMessage: String,
+    val unread: Int,
+    /** When the last message was sent or received, in seconds, for sorting and the row. */
+    val lastActivity: Long?,
+    /** Set for a group conversation (D-035). */
+    val group: GroupSummary? = null,
+    /** The disappearing-message timer, for a one-to-one conversation (D-047). */
+    val timer: DisappearingTimer = DisappearingTimer.OFF,
+    /**
+     * A contact restored from a recovery file who has not reconnected yet:
+     * nothing can be sent until one of you shares a new invitation (D-047).
+     */
+    val needsReconnecting: Boolean = false,
+) {
+    val key: String get() = id.toHex()
+    val isGroup: Boolean get() = group != null
+
+    /** Whether the composer is open: the contact's code has not changed, or the user is still in the group. */
+    val canSend: Boolean get() = group?.isActive ?: (trust.canSend && !needsReconnecting)
+
+    val displayName: String get() = name.ifBlank { "Unnamed contact" }
+}
+
+/**
+ * The first `void://` link in [text], or null. A whole pasted message is
+ * fine: messaging apps wrap a link in words, quotes or brackets, and may not
+ * make a `void://` link tappable at all.
+ */
+fun findVoidLink(text: String): String? {
+    val start = text.indexOf("void://", ignoreCase = true)
+    if (start < 0) return null
+    var end = start
+    while (end < text.length && !text[end].isWhitespace() && text[end] !in "<>\"'") end++
+    return text.substring(start, end).trimEnd('.', ',', ';', ':', '!', '?', ')').ifEmpty { null }
+}
+
+/** The bytes a hex key stands for. */
+fun String.fromHex(): ByteArray = ByteArray(length / 2) { i -> substring(i * 2, i * 2 + 2).toInt(16).toByte() }
 
 /**
  * The one place [Engine] meets Compose state — the Kotlin mirror of
  * `ios/Void/AppState.swift`. Every screen reads from or writes through here;
  * nothing above reimplements protocol logic.
  *
- * Owned by [VoidApplication], not an activity, so rotating the screen no
- * longer destroys the engine (and, before persistence, the identity with it).
+ * Owned by [VoidApplication], not an activity, so rotating the screen leaves
+ * the engine running.
  *
  * ## The engine is the source of truth
  *
- * Contacts, their names and trust, and every message's history and delivery
- * state come from the engine's encrypted database (D-026). What is published
- * here is a copy, refreshed after each tick that changed something.
+ * Contacts, groups, their names and trust, and every message's history and
+ * delivery state come from the engine's encrypted database (D-026). What is
+ * published here is a copy, refreshed after each tick that changed something.
  *
  * ## Threads
  *
  * Every engine call runs on [engineDispatcher], one thread: a tick holds the
  * engine's lock while it waits on the network, so a call from the main thread
  * could freeze the app into "not responding". Compose state is written on the
- * main thread. Tor bootstrap, the relay circuit and call media run on their
- * own threads, because none of them needs the engine's lock while it waits.
+ * main thread. Tor bootstrap, the relay circuit, call media and file transfers
+ * run on their own threads, because none of them needs the engine's lock
+ * while it waits.
+ *
+ * ## Locking (D-047)
+ *
+ * Void locks again after the time away the user chose ([RelockAfter]), asking
+ * for the phone's own screen lock — or, with a PIN set, the PIN — and at
+ * launch too. The duress PIN is typed into the same box: [KeyVault.destroy],
+ * then [Engine.duressDestroy], then an empty Void (D-017).
  */
 class AppState(
     private val context: Context,
@@ -121,14 +230,16 @@ class AppState(
     val fingerprintWords: String,
     private val scope: CoroutineScope,
     private val engineDispatcher: CoroutineDispatcher,
+    private val torBox: TorBox,
+    val prefs: VoidPrefs,
+    /** Ask for the PIN or the phone's own lock before showing anything: Void has just started. */
+    private val lockAtLaunch: Boolean = false,
 ) {
-    var screen by mutableStateOf<Screen>(Screen.List)
-
-    var conversations by mutableStateOf<List<Engine.ContactSummary>>(emptyList())
+    var conversations by mutableStateOf<List<ConversationSummary>>(emptyList())
         private set
-    var messagesByFingerprint by mutableStateOf<Map<String, List<MessageItem>>>(emptyMap())
+    var groups by mutableStateOf<List<GroupSummary>>(emptyList())
         private set
-    var unread by mutableStateOf<Map<String, Int>>(emptyMap())
+    var messagesByKey by mutableStateOf<Map<String, List<MessageItem>>>(emptyMap())
         private set
     var isOffline by mutableStateOf(true)
         private set
@@ -142,6 +253,9 @@ class AppState(
     var notice by mutableStateOf<String?>(null)
         private set
 
+    /** Whether the add-contact screen is up. */
+    var showingNewContact by mutableStateOf(false)
+
     /** The invitation the "show my code" screen is showing, if any. */
     var shownInvite by mutableStateOf<ShownInvite?>(null)
         private set
@@ -153,6 +267,22 @@ class AppState(
     var openedInvite by mutableStateOf<OpenedInvite?>(null)
         private set
 
+    /** A connection the user just confirmed, while it finishes. */
+    var connecting by mutableStateOf<ConnectingContact?>(null)
+        private set
+
+    /** The conversation open in the Chats tab, by key. */
+    var openChat by mutableStateOf<String?>(null)
+        private set
+
+    var selectedTab by mutableStateOf(MainTab.CHATS)
+
+    /** Whether the engine's stored state has been read, so the screens know what they show is real. */
+    var loaded by mutableStateOf(false)
+        private set
+
+    // --- calls ---------------------------------------------------------------------
+
     /** The call in progress, if any. At most one: the engine answers a second offer "busy". */
     var activeCall by mutableStateOf<CallSession?>(null)
         private set
@@ -161,7 +291,7 @@ class AppState(
     var pendingDisclosure by mutableStateOf<PendingCall?>(null)
         private set
 
-    /** A video call's pictures, while one runs. */
+    /** A call's pictures, once either end has video. */
     var callVideo by mutableStateOf<CallVideo?>(null)
         private set
 
@@ -173,11 +303,60 @@ class AppState(
     var remoteRotation by mutableStateOf(0)
         private set
 
-    /** Whether this end's camera is on, in a video call. */
+    /** Whether this end's camera is on. */
     var isCameraOn by mutableStateOf(false)
         private set
 
-    /** Files still being sealed or uploaded, by contact — not in the history until their pointer is sent. */
+    var isFrontCamera by mutableStateOf(true)
+        private set
+
+    /** This end's stream is video-sized: a video call, or a voice call whose camera was turned on (D-041). */
+    var sendingVideo by mutableStateOf(false)
+        private set
+
+    /** The other end's stream is video-sized. */
+    var receivingVideo by mutableStateOf(false)
+        private set
+
+    /** Whether the camera button can be offered: a video call, or a voice call whose other end can switch. */
+    var canTurnOnVideo by mutableStateOf(false)
+        private set
+
+    /** The call screen is tucked away so the rest of the app can be used; a bar at the top brings it back. */
+    var isCallMinimized by mutableStateOf(false)
+
+    /** The user tapped the camera on a voice call: say what it costs first. */
+    var askingToTurnOnVideo by mutableStateOf(false)
+
+    /**
+     * Whether the microphone is muted.
+     *
+     * Muting stops the microphone, not the emission: silence frames go out on
+     * the same cadence, so a muted call and a talking one are the same shape
+     * on the wire.
+     */
+    var isMuted by mutableStateOf(false)
+        private set
+
+    /** Whether the call plays through the loudspeaker. */
+    var isSpeaker by mutableStateOf(false)
+        @JvmName("assignSpeaker") private set
+
+    /** Bumped every second during a call so its details re-read the counts. */
+    var statsTick by mutableStateOf(0)
+        private set
+
+    // --- profile pictures, files, settings --------------------------------------------
+
+    /** This user's fingerprint, under which their own profile picture is kept. */
+    var ownFingerprint by mutableStateOf(ByteArray(0))
+        private set
+
+    /** The user's own picture is being sealed and uploaded (D-042). */
+    var updatingProfilePicture by mutableStateOf(false)
+        private set
+
+    /** Files still being sealed or uploaded, by conversation — not in the history until their pointer is sent. */
     var pendingUploads by mutableStateOf<Map<String, List<MessageItem>>>(emptyMap())
         private set
 
@@ -185,34 +364,26 @@ class AppState(
     var downloads by mutableStateOf<Map<String, TransferProgress>>(emptyMap())
         private set
 
-    /** Bumped once a second during a call so its details re-read the counts. */
-    var statsTick by mutableStateOf(0)
+    var blockedContacts by mutableStateOf<List<BlockedContact>>(emptyList())
         private set
 
-    private var tickJob: Job? = null
-    private var tor: TorHandle? = null
-    private var attaching = false
-    private var reconnectPending = false
-    private var reconnectDelayMs = 5_000L
-    private var callHost: CallHost? = null
-    private var callAudio: CallAudio? = null
-    private var noticeJob: Job? = null
-    private var statsJob: Job? = null
-    private var progressJob: Job? = null
-    private var cameraAllowed = false
+    var retention by mutableStateOf(RetentionPolicy.THIRTY_DAYS)
+        @JvmName("assignRetention") private set
 
-    /** Uploads in flight, by placeholder id. */
-    private val uploads = mutableMapOf<String, UploadJob>()
+    /** Whether the lock screen covers everything. */
+    var isLocked by mutableStateOf(false)
+        private set
 
-    /** Downloads in flight, by attachment id. */
-    private val downloadHandles = mutableMapOf<String, AttachmentTransfer>()
+    var pinState by mutableStateOf(PinState(hasPin = false, hasDuressPin = false))
+        private set
 
-    private class UploadJob(val key: String, val placeholderId: String) {
-        var transfer: AttachmentTransfer? = null
-    }
+    /** What the app does after the duress PIN: start again, empty. */
+    var onDuress: (() -> Unit)? = null
 
-    /** Invitations whose upload progress the tick reports. Touched only on the engine thread. */
-    private val watchedInvites = mutableMapOf<String, ByteArray>()
+    /** Restores a recovery file over this fresh Void. Returns why it failed, or null. */
+    var onRestore: (suspend (ByteArray, String) -> String?)? = null
+
+    private var contactList: List<Engine.ContactSummary> = emptyList()
 
     /**
      * Contacts the user found did not match when comparing codes. The engine
@@ -224,7 +395,65 @@ class AppState(
     /** The conversation on screen, whose new messages are read as they arrive. */
     private var visibleConversation: String? = null
 
+    private var tickJob: Job? = null
+    private var attaching = false
+    private var reconnectPending = false
+    private var reconnectDelayMs = 5_000L
+    private var reconnectJob: Job? = null
+    private var callHost: CallHost? = null
+    private var callAudio: CallAudio? = null
+    private var callMedia: CallMedia? = null
+
+    /** Where the receiving thread finds the call's pictures, which a voice call gets only once a camera is on. */
+    @Volatile private var videoSlot: CallVideo? = null
+    private var noticeJob: Job? = null
+    private var statsJob: Job? = null
+    private var progressJob: Job? = null
+    private var cameraAllowed = false
+    private val ringer = Ringer(context)
+
+    /** Uploads in flight, by placeholder id. */
+    private val uploads = mutableMapOf<String, UploadJob>()
+
+    /** Downloads in flight, by attachment id. */
+    private val downloadHandles = mutableMapOf<String, AttachmentTransfer>()
+
+    /** Picture fetches in flight, by attachment id. */
+    private val profileFetches = mutableSetOf<String>()
+
+    private class UploadJob(val key: String, val placeholderId: String) {
+        var transfer: AttachmentTransfer? = null
+    }
+
+    /** Invitations whose upload progress the tick reports, read on the engine thread. */
+    private val watchedInvites = ConcurrentHashMap<String, ByteArray>()
+
+    /** The contact whose handshake progress the tick should report. */
+    @Volatile private var watchedConnection: ByteArray? = null
+
+    /** When the tick last reloaded conversations after a deposit, and whether one is owed. Engine thread only. */
+    private var sentPending = false
+    private var sentLast = 0L
+
+    /** Whether Void is on screen. */
+    var inForeground = false
+        private set
+
+    /** When the app last left the foreground, if it has not come back since. */
+    private var backgroundedAt: Long? = null
+
+    /** The user is about to see a system screen — a picker, the camera, the share sheet, the phone's own lock. */
+    private var expectingSystemUi = false
+    private var leftForSystemUi = false
+
+    /** Files written out in the clear to be viewed or shared, removed once the user is back. */
+    private val viewedFiles = mutableListOf<File>()
+
+    /** Set once this state is being replaced: nothing it started may change anything after. */
+    private var stopped = false
+
     init {
+        TempFiles.removeAll(context)
         scope.launch { loadStoredState() }
         connectTor()
         startTicking()
@@ -232,14 +461,41 @@ class AppState(
 
     private suspend fun <T> onEngine(block: (Engine) -> T): T = withContext(engineDispatcher) { block(engine) }
 
+    private class Stored(
+        val contacts: List<Engine.ContactSummary>,
+        val groups: List<GroupSummary>,
+        val histories: Map<String, List<StoredMessage>>,
+        val acknowledged: Boolean,
+        val inviteName: String,
+        val retention: RetentionPolicy,
+        val pinState: PinState,
+        val blocked: List<BlockedContact>,
+    )
+
     private suspend fun loadStoredState() {
-        val contacts = onEngine { it.contacts() }
-        val histories = onEngine { e -> contacts.associate { it.key to e.messages(it.fingerprint) } }
-        val (acknowledged, name) = onEngine { it.protectionAcknowledged to it.inviteName }
-        for ((key, history) in histories) applyHistory(key, history)
-        applyContacts(contacts)
-        if (acknowledged) protectionAcknowledged = true
-        inviteName = name
+        val stored = onEngine { e ->
+            val contacts = e.contacts()
+            val groups = e.groups()
+            val histories = mutableMapOf<String, List<StoredMessage>>()
+            for (contact in contacts) histories[contact.key] = e.messages(contact.fingerprint)
+            for (group in groups) histories[group.key] = e.messages(group.id)
+            Stored(contacts, groups, histories, e.protectionAcknowledged, e.inviteName, e.retention, e.pinState, e.blockedContacts())
+        }
+        groups = stored.groups
+        applyContacts(stored.contacts)
+        for ((key, history) in stored.histories) applyHistory(key, history)
+        if (stored.acknowledged) protectionAcknowledged = true
+        inviteName = stored.inviteName
+        retention = stored.retention
+        pinState = stored.pinState
+        blockedContacts = stored.blocked
+        loadProfilePictures()
+        // Asked for at launch too, as iOS asks for Face ID to release the
+        // key: the PIN if there is one, otherwise the phone's own lock.
+        if (lockAtLaunch && protectionAcknowledged && (pinState.hasPin || deviceCanAuthenticate(context))) {
+            isLocked = true
+        }
+        loaded = true
     }
 
     fun finishOnboarding() {
@@ -247,9 +503,9 @@ class AppState(
         scope.launch { runCatching { onEngine { it.acknowledgeProtection() } } }
     }
 
-    fun contact(key: String): Engine.ContactSummary? = conversations.firstOrNull { it.key == key }
+    fun conversation(key: String): ConversationSummary? = conversations.firstOrNull { it.key == key }
 
-    fun name(key: String): String = contact(key)?.name?.ifBlank { null } ?: "Unnamed contact"
+    fun name(key: String): String = conversation(key)?.displayName ?: "Unnamed contact"
 
     // --- ticking (FR-MSG-06) ------------------------------------------------------
 
@@ -258,131 +514,248 @@ class AppState(
         val contactEvents: List<ContactEvent>,
         val callEvents: List<CallEvent>,
         val contacts: List<Engine.ContactSummary>?,
+        val groups: List<GroupSummary>?,
         val histories: Map<String, List<StoredMessage>>,
         val inviteUploads: Map<String, Int?>,
+        val connection: Triple<ByteArray, Int, Boolean>?,
+        val readyHeard: Map<String, Boolean>,
+        val profileChanges: List<ByteArray>,
     )
 
     /**
-     * Once a second, on the engine thread. The scheduler decides what, if
-     * anything, each tick sends — one frame per emission slot, whatever the
-     * app does — so ticking more often only lands each slot closer to its
-     * time. Invitations are collected inside the scheduler's own retrieval
-     * slots (D-025); there is no separate timer for them.
+     * Four times a slot (D-040: a slot is a second), on the engine thread, so
+     * a slot is taken within a quarter of a second of falling due rather than
+     * up to a whole slot late. The engine decides what each slot carries;
+     * ticking more often never sends more. Invitations are collected inside
+     * the scheduler's own retrieval slots (D-025).
      */
     private fun startTicking() {
         tickJob?.cancel()
         tickJob = scope.launch(engineDispatcher) {
             while (isActive) {
-                val update = runTick()
-                withContext(Dispatchers.Main) { apply(update) }
-                delay(1_000)
+                val update = runCatching { runTick() }.getOrNull()
+                if (update != null && !stopped) withContext(Dispatchers.Main) { apply(update) }
+                delay(250)
             }
         }
     }
 
-    /** On the engine thread. */
-    private fun runTick(): TickUpdate {
+    /** On the engine thread. Null when nothing happened, so the screens are not woken four times a second. */
+    private fun runTick(): TickUpdate? {
         val outcome = engine.tick(System.currentTimeMillis())
         val contactEvents = engine.takeContactEvents()
         val callEvents = engine.takeCallEvents()
+        val profileChanges = engine.takeProfileChanges()
 
         val changed = mutableMapOf<String, ByteArray>()
+        var groups: List<GroupSummary>? = null
         when (outcome) {
-            is Engine.TickResult.Retrieved -> outcome.messages.forEach { (fp, _) -> changed[fp.toHex()] = fp }
-            // A message may just have moved to "Sent".
-            Engine.TickResult.Deposited, Engine.TickResult.Refused ->
-                engine.contacts().forEach { changed[it.key] = it.fingerprint }
+            is Engine.TickResult.Retrieved -> {
+                outcome.messages.forEach { (fp, _) -> changed[fp.toHex()] = fp }
+                // A group may have been made, renamed, or changed members.
+                groups = engine.groups()
+            }
+            // A message may just have moved to "Sent": reload, at most every second and a half.
+            Engine.TickResult.Deposited, Engine.TickResult.Refused -> sentPending = true
             else -> {}
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (sentPending && now - sentLast >= 1_500) {
+            sentPending = false
+            sentLast = now
+            engine.contacts().forEach { changed[it.key] = it.fingerprint }
+            engine.groups().forEach { changed[it.key] = it.id }
         }
         var contacts: List<Engine.ContactSummary>? = null
         if (contactEvents.isNotEmpty()) {
             contacts = engine.contacts()
             for (event in contactEvents) {
-                when (event) {
-                    is ContactEvent.Added -> {
-                        changed[event.fingerprint.toHex()] = event.fingerprint
-                        watchedInvites.remove(event.inviteId.toHex())
-                    }
-                    is ContactEvent.InviteExpired -> watchedInvites.remove(event.inviteId.toHex())
-                    else -> {}
-                }
+                if (event is ContactEvent.Added) changed[event.fingerprint.toHex()] = event.fingerprint
             }
         }
-        val histories = changed.mapValues { (_, fp) -> engine.messages(fp) }
-        val uploads = watchedInvites.mapValues { (_, id) -> engine.inviteUploadRemaining(id) }
-        return TickUpdate(outcome, contactEvents, callEvents, contacts, histories, uploads)
+        val histories = changed.mapValues { (_, id) -> engine.messages(id) }
+        val inviteUploads = watchedInvites.mapValues { (_, id) -> engine.inviteUploadRemaining(id) }
+        val connection = watchedConnection?.let { fp -> Triple(fp, engine.pendingRecords(fp), engine.heardFrom(fp)) }
+        // An invitation from someone the user already hears from is shown as
+        // "already connected", not as a fresh one to accept.
+        val readyHeard = contactEvents.filterIsInstance<ContactEvent.InviteReady>()
+            .associate { it.fingerprint.toHex() to engine.heardFrom(it.fingerprint) }
+        if (outcome == Engine.TickResult.Waiting && contactEvents.isEmpty() && callEvents.isEmpty() &&
+            changed.isEmpty() && inviteUploads.isEmpty() && connection == null && profileChanges.isEmpty()
+        ) {
+            return null
+        }
+        return TickUpdate(
+            outcome, contactEvents, callEvents, contacts, groups, histories, inviteUploads, connection, readyHeard,
+            profileChanges,
+        )
     }
 
     private fun apply(update: TickUpdate) {
-        isOffline = update.outcome == Engine.TickResult.Offline
+        val offline = update.outcome == Engine.TickResult.Offline
+        if (offline != isOffline) isOffline = offline
         if (isOffline) scheduleReconnect() else reconnectDelayMs = 5_000
+        update.groups?.let { fresh ->
+            if (fresh != groups) {
+                groups = fresh
+                rebuildConversations()
+            }
+        }
         for ((key, history) in update.histories) applyHistory(key, history)
         update.contacts?.let { applyContacts(it) }
         (update.outcome as? Engine.TickResult.Retrieved)?.let { retrieved ->
-            val counts = unread.toMutableMap()
-            for ((fp, _) in retrieved.messages) {
-                val key = fp.toHex()
-                if (key != visibleConversation) counts[key] = (counts[key] ?: 0) + 1
+            val arrived = retrieved.messages.groupingBy { it.first.toHex() }.eachCount()
+            conversations = conversations.map { c ->
+                val count = arrived[c.key] ?: 0
+                if (count > 0 && c.key != visibleConversation) c.copy(unread = c.unread + count) else c
             }
-            unread = counts
+            sortConversations()
+            for ((fp, text) in retrieved.messages) announce(fp.toHex(), text)
         }
+        if (update.profileChanges.isNotEmpty()) loadProfilePictures()
         shownInvite?.let { shown ->
             val key = shown.id.toHex()
-            if (update.inviteUploads.containsKey(key)) {
-                shownInvite = shown.copy(uploadRemaining = update.inviteUploads[key])
+            if (update.inviteUploads.containsKey(key)) shownInvite = shown.copy(uploadRemaining = update.inviteUploads[key])
+        }
+        update.connection?.let { (fp, remaining, heard) ->
+            val current = connecting
+            if (current != null && current.fingerprint.contentEquals(fp)) {
+                connecting = current.copy(remaining = remaining, total = max(current.total, remaining))
+                if (heard) confirmConnection(fp)
             }
         }
-        update.contactEvents.forEach { handle(it) }
+        update.contactEvents.forEach { handle(it, update.readyHeard) }
         update.callEvents.forEach { handle(it) }
     }
 
     private fun applyContacts(contacts: List<Engine.ContactSummary>) {
-        conversations = contacts.map { c ->
-            if (c.key in mismatched) Engine.ContactSummary(c.fingerprint, TrustState.KEY_CHANGED, c.name) else c
+        contactList = contacts
+        rebuildConversations()
+    }
+
+    /** The conversation list: every contact, then every group, most recent first. */
+    private fun rebuildConversations() {
+        val existing = conversations.associateBy { it.key }
+        val people = contactList.map { contact ->
+            val key = contact.key
+            val last = messagesByKey[key]?.lastOrNull()
+            ConversationSummary(
+                id = contact.fingerprint,
+                name = contact.name,
+                trust = if (key in mismatched) TrustState.KEY_CHANGED else contact.trust,
+                lastMessage = last?.preview ?: existing[key]?.lastMessage.orEmpty(),
+                unread = existing[key]?.unread ?: 0,
+                lastActivity = last?.timestampSeconds ?: existing[key]?.lastActivity,
+                timer = contact.timer,
+                needsReconnecting = contact.needsReconnecting,
+            )
+        }
+        val rooms = groups.map { group ->
+            val key = group.key
+            val last = messagesByKey[key]?.lastOrNull()
+            ConversationSummary(
+                id = group.id,
+                name = group.title,
+                trust = TrustState.UNVERIFIED,
+                lastMessage = last?.preview ?: existing[key]?.lastMessage.orEmpty(),
+                unread = existing[key]?.unread ?: 0,
+                lastActivity = last?.timestampSeconds ?: existing[key]?.lastActivity,
+                group = group,
+            )
+        }
+        conversations = people + rooms
+        sortConversations()
+    }
+
+    /** Most recent first; conversations with no messages yet, by name, after. */
+    private fun sortConversations() {
+        conversations = conversations.sortedWith { a, b ->
+            val x = a.lastActivity
+            val y = b.lastActivity
+            when {
+                x != null && y != null -> y.compareTo(x)
+                x != null -> -1
+                y != null -> 1
+                else -> a.name.compareTo(b.name, ignoreCase = true)
+            }
         }
     }
 
     private fun applyHistory(key: String, history: List<StoredMessage>) {
-        val items = history.map {
+        val items = history.map { message ->
             MessageItem(
-                id = "m${it.id}",
-                text = it.text,
-                isMine = it.isOutgoing,
-                delivery = it.delivery,
-                timestampSeconds = it.timestampSeconds,
-                attachment = it.attachment,
-                transfer = it.attachment?.let { file -> downloads[file.key] },
+                id = "m${message.id}",
+                text = message.text,
+                isMine = message.isOutgoing,
+                delivery = message.delivery,
+                timestampSeconds = message.timestampSeconds,
+                attachment = message.attachment,
+                transfer = message.attachment?.let { downloads[it.key] },
+                author = message.author,
+                isNotice = message.isNotice,
             )
         }
-        messagesByFingerprint = messagesByFingerprint + (key to items)
+        messagesByKey = messagesByKey + (key to items)
+        val last = items.lastOrNull()
+        conversations = conversations.map { c ->
+            if (c.key != key) {
+                c
+            } else if (last != null) {
+                c.copy(lastMessage = last.preview, lastActivity = last.timestampSeconds)
+            } else {
+                c.copy(lastMessage = "")
+            }
+        }
         // Fetch what arrived, if it is small enough to fetch unasked.
         for (item in items) {
             val file = item.attachment ?: continue
             if (!item.isMine && !file.isLocal && file.size <= AUTO_DOWNLOAD_LIMIT && downloads[file.key] == null) {
-                val fingerprint = conversations.firstOrNull { it.key == key }?.fingerprint ?: continue
-                download(file, fingerprint)
+                download(file, key)
             }
         }
     }
 
     /** Everything a conversation shows: the history, then any file of ours still on its way. */
-    fun items(key: String): List<MessageItem> =
-        messagesByFingerprint[key].orEmpty() + pendingUploads[key].orEmpty()
+    fun items(key: String): List<MessageItem> = messagesByKey[key].orEmpty() + pendingUploads[key].orEmpty()
 
-    fun lastMessage(key: String): String = items(key).lastOrNull()?.preview.orEmpty()
-
-    /** When the last message was sent or received, in seconds; for sorting and the row. */
-    fun lastActivity(key: String): Long? = items(key).lastOrNull()?.timestampSeconds
+    private suspend fun refreshContacts() {
+        applyContacts(onEngine { it.contacts() })
+    }
 
     fun openConversation(key: String) {
         visibleConversation = key
-        unread = unread - key
-        screen = Screen.Conversation(key)
+        conversations = conversations.map { if (it.key == key && it.unread != 0) it.copy(unread = 0) else it }
+        selectedTab = MainTab.CHATS
+        openChat = key
     }
 
     fun closeConversation() {
         visibleConversation = null
-        screen = Screen.List
+        openChat = null
+    }
+
+    /** The user tapped a notification: bring that conversation forward. */
+    fun openFromNotification(key: String) {
+        if (conversation(key) == null) return
+        showingNewContact = false
+        isCallMinimized = activeCall != null
+        openConversation(key)
+    }
+
+    /**
+     * A message arrived: say so, unless the user is already looking at it. In
+     * the app, a line at the top; outside it, a notification saying as much as
+     * the user chose ([NotificationContent]).
+     */
+    private fun announce(key: String, text: String) {
+        val from = name(key)
+        if (inForeground) {
+            if (key == visibleConversation) return
+            val body = if (text.isEmpty()) "Sent you something" else text.take(80)
+            showNotice("$from: $body")
+        } else {
+            Notifier.message(context, prefs.notificationContent, from, key, text)
+        }
     }
 
     private fun showNotice(text: String) {
@@ -400,24 +773,19 @@ class AppState(
 
     // --- Tor and the relay ------------------------------------------------------------
 
-    private fun torDirs(): Pair<File, File> =
-        File(context.noBackupFilesDir, "tor-state") to File(context.cacheDir, "tor-cache")
-
     /** Bootstrap Arti off the main thread, then attach the relay. */
     private fun connectTor() {
-        if (tor != null || torStatus == TorStatus.BOOTSTRAPPING) return
+        if (torBox.handle != null) {
+            attachRelay()
+            return
+        }
+        if (torStatus == TorStatus.BOOTSTRAPPING) return
         torStatus = TorStatus.BOOTSTRAPPING
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val (state, cache) = torDirs()
-                    state.mkdirs()
-                    cache.mkdirs()
-                    TorHandle.bootstrap(state.absolutePath, cache.absolutePath)
-                }
-            }
+            val result = withContext(Dispatchers.IO) { runCatching { torBox.bootstrap(context) } }
+            if (stopped) return@launch
             result.onSuccess {
-                tor = it
+                torStatus = TorStatus.NOT_STARTED
                 attachRelay()
             }.onFailure {
                 torStatus = TorStatus.FAILED
@@ -432,14 +800,16 @@ class AppState(
      * taken only once the circuit exists.
      */
     private fun attachRelay() {
-        val tor = tor ?: return
-        if (attaching) return
+        val tor = torBox.handle ?: return
+        if (attaching || stopped) return
         attaching = true
+        torStatus = TorStatus.BOOTSTRAPPING
         scope.launch {
             val attached = withContext(Dispatchers.IO) {
                 runCatching { engine.attachTor(tor, RelayConfig.ONION_ADDRESS, RelayConfig.PORT) }.isSuccess
             }
             attaching = false
+            if (stopped) return@launch
             if (attached) {
                 torStatus = TorStatus.CONNECTED
                 reconnectDelayMs = 5_000
@@ -456,15 +826,76 @@ class AppState(
      * meanwhile (FR-TRANS-05); messages wait in the outbox.
      */
     private fun scheduleReconnect() {
-        if (reconnectPending || attaching || torStatus == TorStatus.BOOTSTRAPPING) return
+        if (reconnectPending || attaching || torStatus == TorStatus.BOOTSTRAPPING || stopped) return
         reconnectPending = true
         val wait = reconnectDelayMs
         reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(300_000)
-        scope.launch {
+        reconnectJob = scope.launch {
             delay(wait)
             reconnectPending = false
-            if (tor == null) connectTor() else if (isOffline) attachRelay()
+            if (torBox.handle == null) connectTor() else if (isOffline) attachRelay()
         }
+    }
+
+    // --- leaving and coming back ---------------------------------------------------------
+
+    /** Before opening a picker, the camera, the share sheet or the phone's own lock: leaving for it is not leaving Void. */
+    fun expectSystemUi() {
+        expectingSystemUi = true
+    }
+
+    /**
+     * Back from something that only paused Void, or never left it — a
+     * permission dialog, the fingerprint prompt. Without this, the next
+     * ordinary trip away would be mistaken for one through a picker, and
+     * lock later than the user chose.
+     */
+    fun systemUiDone() {
+        expectingSystemUi = false
+    }
+
+    /** The user switched away from Void. */
+    fun enteredBackground() {
+        inForeground = false
+        leftForSystemUi = expectingSystemUi
+        expectingSystemUi = false
+        backgroundedAt = SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * Back in the foreground. Lock again if the user was away long enough, and
+     * reconnect now rather than waiting out a backoff that may have grown to
+     * minutes, on a fresh circuit if the app was gone long enough for the old
+     * one to be dead.
+     */
+    fun becameActive() {
+        inForeground = true
+        expectingSystemUi = false
+        val left = backgroundedAt
+        val away = left?.let { (SystemClock.elapsedRealtime() - it) / 1000.0 } ?: 0.0
+        if (left != null) {
+            // A picker or the camera is part of using Void; only a long
+            // absence through one locks it.
+            if (!leftForSystemUi || away >= max(prefs.relockAfter.seconds, 300)) relockIfDue(away)
+            leftForSystemUi = false
+            removeViewedFiles()
+        }
+        backgroundedAt = null
+        Notifier.clearCall(context)
+        reconnectDelayMs = 5_000
+        reconnectJob?.cancel()
+        reconnectJob = null
+        reconnectPending = false
+        if (torBox.handle == null) {
+            if (torStatus != TorStatus.BOOTSTRAPPING) connectTor()
+        } else if (isOffline || torStatus == TorStatus.FAILED || away > 20) {
+            attachRelay()
+        }
+    }
+
+    private fun removeViewedFiles() {
+        for (file in viewedFiles) TempFiles.remove(file)
+        viewedFiles.clear()
     }
 
     // --- invitations made here (FR-DISC-01) --------------------------------------------
@@ -481,17 +912,16 @@ class AppState(
             try {
                 val created = onEngine { e ->
                     if (e.inviteName != myLabel) e.setInviteName(myLabel)
-                    val created = e.createInvite(
+                    e.createInvite(
                         relay = RelayConfig.ADDRESS,
                         myLabel = myLabel,
                         contactLabel = label,
                         now = System.currentTimeMillis() / 1000,
                         ttlSeconds = 24 * 60 * 60,
                     )
-                    shownInvite?.let { watchedInvites.remove(it.id.toHex()) }
-                    watchedInvites[created.id.toHex()] = created.id
-                    created
                 }
+                shownInvite?.let { watchedInvites.remove(it.id.toHex()) }
+                watchedInvites[created.id.toHex()] = created.id
                 shownInvite = ShownInvite(created.id, created.link, label)
             } catch (e: VoidException) {
                 lastError = e.message
@@ -501,33 +931,30 @@ class AppState(
 
     /** Stop showing the code. The invitation stays open until it expires. */
     fun dismissShownInvite() {
-        val id = shownInvite?.id ?: return
+        shownInvite?.let { watchedInvites.remove(it.id.toHex()) }
         shownInvite = null
-        scope.launch { onEngine { watchedInvites.remove(id.toHex()) } }
     }
 
     /** Withdraw the shown invitation entirely. */
     fun cancelShownInvite() {
         val id = shownInvite?.id ?: return
-        shownInvite = null
-        scope.launch {
-            onEngine { e ->
-                watchedInvites.remove(id.toHex())
-                e.cancelInvite(id)
-            }
-        }
+        dismissShownInvite()
+        scope.launch { onEngine { it.cancelInvite(id) } }
     }
 
     // --- invitations opened here ------------------------------------------------------
 
-    /** Open a scanned or pasted link and start collecting the invitation. */
+    /** Open a scanned, tapped or pasted link — or a whole pasted message with one in it. */
     fun openInvite(link: String) {
-        val trimmed = link.trim()
+        val trimmed = findVoidLink(link) ?: link.trim()
         if (trimmed.isEmpty()) return
-        openedInvite?.let { previous -> scope.launch { onEngine { it.cancelFetch(previous.fetchId) } } }
+        val previous = openedInvite?.fetchId
         scope.launch {
             try {
                 val fetchId = onEngine { it.openInvite(trimmed, System.currentTimeMillis() / 1000) }
+                // The same code scanned again is the same fetch, and keeps what
+                // it has collected. Only a different one replaces it.
+                if (previous != null && !previous.contentEquals(fetchId)) onEngine { it.cancelFetch(previous) }
                 // A full link is ready at once, and its event may already be queued.
                 if (openedInvite?.fetchId?.contentEquals(fetchId) != true) {
                     openedInvite = OpenedInvite(fetchId, OpenedInvite.Stage.Fetching)
@@ -538,47 +965,146 @@ class AppState(
         }
     }
 
-    /** Connect using the invitation that arrived. [name] may be empty to keep the one it carried. */
-    fun confirmOpenedInvite(name: String, firstMessage: String) {
+    /**
+     * Connect using the invitation that arrived. [name] may be empty to keep
+     * the one it carried; [firstMessage] may be empty. [again] connects with
+     * someone already a contact, after the user said to.
+     *
+     * The screen stays up afterwards, showing the handshake leave and then the
+     * other side confirm: the step most often lost was someone putting their
+     * phone away the moment they tapped Connect.
+     */
+    fun confirmOpenedInvite(name: String, firstMessage: String, again: Boolean = false) {
         val opened = openedInvite ?: return
-        if (opened.stage !is OpenedInvite.Stage.Ready) return
+        val inviterName = when (val stage = opened.stage) {
+            is OpenedInvite.Stage.Ready -> stage.inviterName
+            is OpenedInvite.Stage.AlreadyConnected -> if (again) stage.name else return
+            else -> return
+        }
+        val localName = name.trim()
+        val message = firstMessage.trim()
         scope.launch {
             try {
-                val (key, contacts, history) = onEngine { e ->
-                    val fp = e.confirmInvite(opened.fetchId, name.trim(), firstMessage.trim(), System.currentTimeMillis() / 1000)
-                    Triple(fp.toHex(), e.contacts(), e.messages(fp))
+                val now = System.currentTimeMillis() / 1000
+                val result = onEngine { e ->
+                    val fp = if (again) {
+                        e.confirmInviteAgain(opened.fetchId, localName, message, now)
+                    } else {
+                        e.confirmInvite(opened.fetchId, localName, message, now)
+                    }
+                    Triple(fp, e.contacts(), e.messages(fp)) to e.pendingRecords(fp)
                 }
+                val (fp, contacts, history) = result.first
+                val remaining = result.second
                 openedInvite = null
-                applyHistory(key, history)
                 applyContacts(contacts)
-                screen = Screen.List
+                applyHistory(fp.toHex(), history)
+                val shown = localName.ifEmpty { inviterName }
+                connecting = ConnectingContact(fp, shown.ifEmpty { "them" }, remaining, max(1, remaining))
+                watchedConnection = fp
             } catch (e: VoidException) {
-                openedInvite = null
-                lastError = e.message
+                val stage = opened.stage
+                if (e.status == VoidStatus.ALREADY_CONNECTED && stage is OpenedInvite.Stage.Ready) {
+                    openedInvite = opened.copy(
+                        stage = OpenedInvite.Stage.AlreadyConnected(
+                            knownName(stage.fingerprint) ?: stage.inviterName,
+                            stage.fingerprint,
+                        ),
+                    )
+                } else {
+                    openedInvite = null
+                    lastError = e.message
+                }
             }
         }
     }
 
-    fun cancelOpenedInvite() {
-        val opened = openedInvite ?: return
-        openedInvite = null
-        scope.launch { onEngine { it.cancelFetch(opened.fetchId) } }
+    /** The other side has the session: tell the screen, or the user if the screen is gone. */
+    private fun confirmConnection(fingerprint: ByteArray) {
+        val current = connecting ?: return
+        if (!current.fingerprint.contentEquals(fingerprint) || current.confirmed) return
+        connecting = current.copy(confirmed = true, remaining = 0)
+        watchedConnection = null
+        if (!showingNewContact) showNotice("You're connected with ${current.name}.")
     }
 
-    private fun handle(event: ContactEvent) {
+    /** The user closed the screen showing the connection finish. */
+    fun dismissConnecting() {
+        val current = connecting
+        // Still collected and confirmed in the background; the notice comes when it is.
+        if (current != null && !current.confirmed) return
+        connecting = null
+        watchedConnection = null
+    }
+
+    /** Stop showing a connection that is still finishing, to add someone else. It finishes regardless. */
+    fun stopShowingConnection() {
+        connecting = null
+        watchedConnection = null
+    }
+
+    /** Open the conversation with whoever the user just connected with, or was already connected with. */
+    fun openConnected(fingerprint: ByteArray) {
+        connecting = null
+        watchedConnection = null
+        openedInvite?.let { opened -> scope.launch { onEngine { it.cancelFetch(opened.fetchId) } } }
+        openedInvite = null
+        dismissShownInvite()
+        showingNewContact = false
+        openConversation(fingerprint.toHex())
+    }
+
+    /**
+     * The add-contact screen was closed. A code being shown stays valid, an
+     * invitation being collected keeps being collected — the screen comes back
+     * when it is ready — and a connection finishing keeps finishing.
+     */
+    fun newContactScreenClosed() {
+        showingNewContact = false
+        dismissShownInvite()
+        if (openedInvite?.stage is OpenedInvite.Stage.Failed) cancelOpenedInvite()
+        dismissConnecting()
+    }
+
+    private fun knownName(fingerprint: ByteArray): String? =
+        contactList.firstOrNull { it.fingerprint.contentEquals(fingerprint) }?.name
+
+    fun cancelOpenedInvite() {
+        val id = openedInvite?.fetchId ?: return
+        openedInvite = null
+        scope.launch { onEngine { it.cancelFetch(id) } }
+    }
+
+    private fun handle(event: ContactEvent, readyHeard: Map<String, Boolean>) {
         when (event) {
             is ContactEvent.Added -> {
+                watchedInvites.remove(event.inviteId.toHex())
                 val who = event.name.ifBlank { "Someone" }
-                shownInvite?.let { if (it.id.contentEquals(event.inviteId)) shownInvite = it.copy(joinedName = who) }
+                shownInvite?.let {
+                    if (it.id.contentEquals(event.inviteId)) {
+                        shownInvite = it.copy(joinedName = who, joinedFingerprint = event.fingerprint)
+                    }
+                }
                 showNotice("$who accepted your invitation.")
             }
             is ContactEvent.InviteExpired -> {
+                watchedInvites.remove(event.inviteId.toHex())
                 shownInvite?.let { if (it.id.contentEquals(event.inviteId)) shownInvite = it.copy(expired = true) }
             }
             is ContactEvent.InviteReady -> {
                 val current = openedInvite
                 if (current == null || current.fetchId.contentEquals(event.fetchId)) {
-                    openedInvite = OpenedInvite(event.fetchId, OpenedInvite.Stage.Ready(event.inviterName, event.fingerprint))
+                    val stage = if (readyHeard[event.fingerprint.toHex()] == true) {
+                        OpenedInvite.Stage.AlreadyConnected(
+                            knownName(event.fingerprint) ?: event.inviterName,
+                            event.fingerprint,
+                        )
+                    } else {
+                        OpenedInvite.Stage.Ready(event.inviterName, event.fingerprint)
+                    }
+                    openedInvite = OpenedInvite(event.fetchId, stage)
+                    // Collected while the screen was closed: bring it back.
+                    if (!showingNewContact) showingNewContact = true
                 }
             }
             is ContactEvent.InviteFailed -> {
@@ -587,28 +1113,55 @@ class AppState(
                     openedInvite = current.copy(stage = OpenedInvite.Stage.Failed(event.reason.explanation))
                 }
             }
+            is ContactEvent.Confirmed -> {
+                confirmConnection(event.fingerprint)
+                // A contact just made has not had this user's picture.
+                scope.launch {
+                    runCatching { onEngine { it.sendProfilePicture(event.fingerprint, System.currentTimeMillis() / 1000) } }
+                }
+            }
+            is ContactEvent.Changed -> scope.launch {
+                refreshContacts()
+                reloadHistory(event.fingerprint.toHex())
+            }
+            ContactEvent.HistoryChanged -> scope.launch { reloadAllHistories() }
         }
     }
 
-    // --- sending, names, verification -------------------------------------------------
+    /** Read one conversation's history again from the engine. */
+    private suspend fun reloadHistory(key: String) {
+        val id = key.fromHex()
+        applyHistory(key, onEngine { it.messages(id) })
+    }
 
-    fun send(fingerprint: ByteArray, text: String) {
-        val key = fingerprint.toHex()
+    /** Read every loaded history again — after messages expired or a history was cleared. */
+    private suspend fun reloadAllHistories() {
+        val keys = messagesByKey.keys.toList()
+        val histories = onEngine { e -> keys.associateWith { e.messages(it.fromHex()) } }
+        for ((key, history) in histories) applyHistory(key, history)
+    }
+
+    // --- sending ------------------------------------------------------------------------
+
+    fun send(key: String, text: String) {
+        val id = key.fromHex()
         // Shown at once as "Waiting to send", then replaced by the stored copy.
-        val pending = MessageItem(
-            "q${System.nanoTime()}", text, true, DeliveryState.QUEUED, System.currentTimeMillis() / 1000,
-        )
-        messagesByFingerprint = messagesByFingerprint + (key to (messagesByFingerprint[key].orEmpty() + pending))
+        val pending = MessageItem("q${System.nanoTime()}", text, true, DeliveryState.QUEUED, System.currentTimeMillis() / 1000)
+        messagesByKey = messagesByKey + (key to (messagesByKey[key].orEmpty() + pending))
+        conversations = conversations.map {
+            if (it.key == key) it.copy(lastMessage = pending.preview, lastActivity = pending.timestampSeconds) else it
+        }
+        sortConversations()
         scope.launch {
             try {
                 val history = onEngine { e ->
-                    e.send(fingerprint, text, System.currentTimeMillis() / 1000)
-                    e.messages(fingerprint)
+                    e.send(id, text, System.currentTimeMillis() / 1000)
+                    e.messages(id)
                 }
                 applyHistory(key, history)
             } catch (e: VoidException) {
                 lastError = e.message
-                applyHistory(key, onEngine { it.messages(fingerprint) })
+                applyHistory(key, onEngine { it.messages(id) })
             }
         }
     }
@@ -619,10 +1172,9 @@ class AppState(
      * Seal, upload, then send a file. Shows at once as a placeholder with its
      * progress; becomes an ordinary message once its pointer is queued.
      */
-    fun sendFile(outgoing: OutgoingFile, fingerprint: ByteArray) {
-        val key = fingerprint.toHex()
+    fun sendFile(outgoing: OutgoingFile, key: String) {
         if (outgoing.file.length() > VoidCore.attachmentMaxBytes()) {
-            outgoing.file.delete()
+            TempFiles.remove(outgoing.file)
             lastError = VoidException(VoidStatus.TOO_LARGE).message
             return
         }
@@ -647,13 +1199,11 @@ class AppState(
                     engine.prepareAttachment(
                         outgoing.file, outgoing.name, outgoing.mime, outgoing.width, outgoing.height, outgoing.caption,
                     )
-                }.also { outgoing.file.delete() }
+                }.also { TempFiles.remove(outgoing.file) }
             }
             sealed.onSuccess { transfer ->
                 job.transfer = transfer
-                updatePlaceholder(job) { item ->
-                    item.copy(attachment = item.attachment?.copy(id = transfer.id, isLocal = true))
-                }
+                updatePlaceholder(job) { item -> item.copy(attachment = item.attachment?.copy(id = transfer.id, isLocal = true)) }
                 upload(job)
             }.onFailure { failUpload(job, it.message ?: "That file couldn't be read.") }
         }
@@ -661,7 +1211,7 @@ class AppState(
 
     private fun upload(job: UploadJob) {
         val transfer = job.transfer ?: return
-        val tor = tor ?: run {
+        val tor = torBox.handle ?: run {
             failUpload(job, "Waiting for the network. Try again once Void is connected.")
             return
         }
@@ -669,16 +1219,16 @@ class AppState(
         watchProgress()
         scope.launch {
             val uploaded = withContext(Dispatchers.IO) { runCatching { transfer.upload(tor) } }
-            if (uploads[job.placeholderId] == null) return@launch
+            if (uploads[job.placeholderId] == null || stopped) return@launch
             uploaded.onFailure {
                 failUpload(job, transferFailure(it, upload = true))
                 return@launch
             }
-            val fingerprint = conversations.firstOrNull { it.key == job.key }?.fingerprint ?: return@launch
+            val id = job.key.fromHex()
             try {
                 val history = onEngine { e ->
-                    e.sendAttachment(transfer, fingerprint, System.currentTimeMillis() / 1000)
-                    e.messages(fingerprint)
+                    e.sendAttachment(transfer, id, System.currentTimeMillis() / 1000)
+                    e.messages(id)
                 }
                 uploads.remove(job.placeholderId)
                 transfer.free()
@@ -715,11 +1265,11 @@ class AppState(
         pendingUploads = pendingUploads + (job.key to pendingUploads[job.key].orEmpty().filter { it.id != placeholderId })
     }
 
-    /** Fetch a received file over a circuit of its own. */
-    fun download(file: AttachmentInfo, fingerprint: ByteArray) {
+    /** Fetch a received file over a circuit of its own. [key] is the conversation it arrived in. */
+    fun download(file: AttachmentInfo, key: String) {
         val existing = downloads[file.key]
         if (existing != null && existing.failure == null) return
-        val tor = tor ?: run {
+        val tor = torBox.handle ?: run {
             setDownload(file.key, TransferProgress(upload = false, fraction = 0f, failure = "Waiting for the network."))
             return
         }
@@ -734,9 +1284,10 @@ class AppState(
             val fetched = withContext(Dispatchers.IO) { runCatching { transfer.download(tor) } }
             downloadHandles.remove(file.key)
             transfer.free()
+            if (stopped) return@launch
             fetched.onSuccess {
                 downloads = downloads - file.key
-                applyHistory(fingerprint.toHex(), onEngine { it.messages(fingerprint) })
+                reloadHistory(key)
             }.onFailure {
                 setDownload(file.key, TransferProgress(upload = false, fraction = 0f, failure = transferFailure(it, upload = false)))
             }
@@ -745,8 +1296,8 @@ class AppState(
 
     private fun setDownload(id: String, progress: TransferProgress?) {
         downloads = if (progress == null) downloads - id else downloads + (id to progress)
-        messagesByFingerprint = messagesByFingerprint.mapValues { (_, items) ->
-            items.map { if (it.attachment?.key == id) it.copy(transfer = progress) else it }
+        messagesByKey = messagesByKey.mapValues { (_, items) ->
+            if (items.none { it.attachment?.key == id }) items else items.map { if (it.attachment?.key == id) it.copy(transfer = progress) else it }
         }
     }
 
@@ -757,7 +1308,7 @@ class AppState(
             while (isActive) {
                 delay(250)
                 var moving = false
-                for (job in uploads.values) {
+                for (job in uploads.values.toList()) {
                     val transfer = job.transfer ?: continue
                     val fraction = transfer.fraction
                     updatePlaceholder(job) { item ->
@@ -786,16 +1337,171 @@ class AppState(
             else -> if (upload) "The relay didn't take the file. Try again later." else "This file didn't arrive intact."
         }
 
-    /** The bytes of a file this phone holds — for showing an image. Off the engine thread. */
+    /** The bytes of a file this phone holds — for showing or playing it from memory. Off the engine thread. */
     suspend fun attachmentData(file: AttachmentInfo): ByteArray? =
-        withContext(Dispatchers.IO) { engine.readAttachment(file.id) }
+        withContext(Dispatchers.IO) { runCatching { engine.readAttachment(file.id) }.getOrNull() }
 
-    /** A file written out in the clear for a viewer or the share sheet, in the cache; delete when done. */
-    suspend fun exportAttachment(file: AttachmentInfo): File? = withContext(Dispatchers.IO) {
-        val folder = File(context.cacheDir, "void-open/${System.nanoTime()}").apply { mkdirs() }
-        val dest = File(folder, file.name.ifBlank { "file" })
-        runCatching { engine.exportAttachment(file.id, dest) }.map { dest }.getOrNull()
+    /**
+     * A file written out in the clear for another app to open or share, in
+     * the cache; removed once the user is back in Void.
+     */
+    suspend fun exportAttachment(file: AttachmentInfo): File? {
+        val dest = TempFiles.path(context, file.name.ifBlank { "file" })
+        val written = withContext(Dispatchers.IO) { runCatching { engine.exportAttachment(file.id, dest) }.isSuccess }
+        if (!written) {
+            TempFiles.remove(dest)
+            return null
+        }
+        viewedFiles.add(dest)
+        return dest
     }
+
+    // --- profile pictures (D-042) --------------------------------------------------------
+
+    /** Show every profile picture this phone knows, fetching any that is not here yet. */
+    fun loadProfilePictures() {
+        scope.launch {
+            val (me, pictures) = onEngine { it.ownFingerprint to it.profilePictures() }
+            ownFingerprint = me
+            ProfilePictures.keepOnly(pictures.map { it.ownerKey }.toSet())
+            for (picture in pictures) {
+                if (picture.isLocal) showProfilePicture(picture) else fetchProfilePicture(picture)
+            }
+        }
+    }
+
+    private fun showProfilePicture(picture: ProfilePicture) {
+        val owner = picture.ownerKey
+        val id = picture.id.toHex()
+        if (ProfilePictures.id(owner) == id) return
+        scope.launch {
+            val image = withContext(Dispatchers.IO) {
+                runCatching { engine.readAttachment(picture.id) }.getOrNull()?.let { Images.decode(it, 320)?.asImageBitmap() }
+            }
+            ProfilePictures.set(owner, image, if (image == null) null else id)
+        }
+    }
+
+    private fun fetchProfilePicture(picture: ProfilePicture) {
+        val tor = torBox.handle ?: return
+        val id = picture.id.toHex()
+        if (id in profileFetches) return
+        profileFetches.add(id)
+        scope.launch {
+            val transfer = onEngine { it.openAttachment(picture.id) }
+            if (transfer == null) {
+                profileFetches.remove(id)
+                return@launch
+            }
+            val fetched = withContext(Dispatchers.IO) { runCatching { transfer.download(tor) }.isSuccess }
+            transfer.free()
+            profileFetches.remove(id)
+            if (fetched && !stopped) showProfilePicture(ProfilePicture(picture.owner, picture.id, true))
+        }
+    }
+
+    /** Make [bytes] this user's picture: square it, seal it, park it on the relay, and send every contact the reference. */
+    fun setProfilePicture(bytes: ByteArray) {
+        val tor = torBox.handle ?: run {
+            lastError = "Void isn't connected yet. Try again once it is."
+            return
+        }
+        updatingProfilePicture = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = OutgoingMedia.prepareProfilePicture(context, bytes)
+                        ?: throw IllegalArgumentException("unreadable")
+                    val transfer = try {
+                        engine.prepareAttachment(file.file, file.name, file.mime, file.width, file.height, "")
+                    } finally {
+                        TempFiles.remove(file.file)
+                    }
+                    try {
+                        transfer.upload(tor)
+                    } catch (e: Exception) {
+                        transfer.free()
+                        throw e
+                    }
+                    transfer
+                }
+            }
+            result.onSuccess { transfer ->
+                try {
+                    onEngine { it.setProfilePicture(transfer, System.currentTimeMillis() / 1000) }
+                } catch (e: VoidException) {
+                    lastError = e.message
+                } finally {
+                    transfer.free()
+                }
+            }.onFailure {
+                lastError = if (it is IllegalArgumentException) "That photo couldn't be used." else transferFailure(it, upload = true)
+            }
+            updatingProfilePicture = false
+            loadProfilePictures()
+        }
+    }
+
+    /** Stop showing a picture, here and to every contact. */
+    fun removeProfilePicture() {
+        scope.launch {
+            try {
+                onEngine { it.setProfilePicture(null, System.currentTimeMillis() / 1000) }
+                ProfilePictures.set(ownFingerprint.toHex(), null, null)
+            } catch (e: VoidException) {
+                lastError = e.message
+            }
+            loadProfilePictures()
+        }
+    }
+
+    // --- groups (D-035) -------------------------------------------------------------------
+
+    /** Make a group with [members], all contacts, and open it once it exists. */
+    fun createGroup(name: String, members: List<ByteArray>, opened: (String) -> Unit) {
+        scope.launch {
+            try {
+                val (id, fresh, history) = onEngine { e ->
+                    val id = e.createGroup(name, members, System.currentTimeMillis() / 1000)
+                    Triple(id, e.groups(), e.messages(id))
+                }
+                groups = fresh
+                rebuildConversations()
+                applyHistory(id.toHex(), history)
+                opened(id.toHex())
+            } catch (e: VoidException) {
+                lastError = e.message
+            }
+        }
+    }
+
+    /** Set who is in a group the user made: everyone but the user. */
+    fun setGroupMembers(id: ByteArray, members: List<ByteArray>) =
+        groupChange(id) { it.setGroupMembers(id, members, System.currentTimeMillis() / 1000) }
+
+    fun renameGroup(id: ByteArray, name: String) =
+        groupChange(id) { it.renameGroup(id, name.trim(), System.currentTimeMillis() / 1000) }
+
+    /** Leave a group; for the user who made it, close it for everyone. */
+    fun leaveGroup(id: ByteArray) = groupChange(id) { it.leaveGroup(id, System.currentTimeMillis() / 1000) }
+
+    private fun groupChange(id: ByteArray, change: (Engine) -> Unit) {
+        scope.launch {
+            try {
+                val (fresh, history) = onEngine { e ->
+                    change(e)
+                    e.groups() to e.messages(id)
+                }
+                groups = fresh
+                rebuildConversations()
+                applyHistory(id.toHex(), history)
+            } catch (e: VoidException) {
+                lastError = e.message
+            }
+        }
+    }
+
+    // --- contacts ------------------------------------------------------------------------
 
     /** Change the name this device shows for a contact. Never transmitted. */
     fun renameContact(fingerprint: ByteArray, name: String) {
@@ -808,12 +1514,208 @@ class AppState(
         }
     }
 
+    /** Remove a contact, and with [deleteHistory] everything said with them. They are not told. */
+    fun removeContact(fingerprint: ByteArray, deleteHistory: Boolean) =
+        manageContact(fingerprint, deleteHistory) { it.removeContact(fingerprint, deleteHistory) }
+
+    /** Remove a contact and refuse any connection from them from now on. */
+    fun blockContact(fingerprint: ByteArray, deleteHistory: Boolean) {
+        manageContact(fingerprint, deleteHistory) { it.blockContact(fingerprint, deleteHistory, System.currentTimeMillis() / 1000) }
+    }
+
+    private fun manageContact(fingerprint: ByteArray, deleteHistory: Boolean, change: (Engine) -> Unit) {
+        val key = fingerprint.toHex()
+        scope.launch {
+            try {
+                val (contacts, blocked) = onEngine { e ->
+                    change(e)
+                    e.contacts() to e.blockedContacts()
+                }
+                if (deleteHistory) messagesByKey = messagesByKey - key
+                if (openChat == key) closeConversation()
+                applyContacts(contacts)
+                blockedContacts = blocked
+                ProfilePictures.set(key, null, null)
+            } catch (e: VoidException) {
+                lastError = e.message
+            }
+        }
+    }
+
+    fun refreshBlocked() {
+        scope.launch { blockedContacts = onEngine { it.blockedContacts() } }
+    }
+
+    fun unblock(fingerprint: ByteArray) {
+        scope.launch {
+            try {
+                blockedContacts = onEngine { e ->
+                    e.unblockContact(fingerprint)
+                    e.blockedContacts()
+                }
+            } catch (e: VoidException) {
+                lastError = e.message
+            }
+        }
+    }
+
+    // --- disappearing messages and history (D-047) ----------------------------------------
+
+    fun setDisappearingTimer(timer: DisappearingTimer, fingerprint: ByteArray) {
+        scope.launch {
+            try {
+                applyContacts(
+                    onEngine { e ->
+                        e.setDisappearingTimer(timer, fingerprint, System.currentTimeMillis() / 1000)
+                        e.contacts()
+                    },
+                )
+                reloadHistory(fingerprint.toHex())
+            } catch (e: VoidException) {
+                lastError = e.message
+            }
+        }
+    }
+
+    fun setRetention(policy: RetentionPolicy) {
+        retention = policy
+        scope.launch {
+            try {
+                onEngine { it.setRetention(policy, System.currentTimeMillis() / 1000) }
+                reloadAllHistories()
+            } catch (e: VoidException) {
+                lastError = e.message
+                retention = onEngine { it.retention }
+            }
+        }
+    }
+
+    // --- locking (D-047) ---------------------------------------------------------------------
+
+    private fun relockIfDue(awaySeconds: Double) {
+        if (isLocked || !protectionAcknowledged) return
+        if (!prefs.relockAfter.locks(awaySeconds)) return
+        // The phone's own lock needs a screen lock set; a PIN does not.
+        if (pinState.hasPin || deviceCanAuthenticate(context)) isLocked = true
+    }
+
+    /** The phone's own lock said yes, for a Void with no PIN. */
+    fun unlockedWithDevice() {
+        if (!pinState.hasPin) isLocked = false
+    }
+
+    /** The phone no longer has a screen lock to ask for: nothing to unlock with but itself. */
+    fun unlockWithoutDeviceLock() {
+        if (!pinState.hasPin && !deviceCanAuthenticate(context)) isLocked = false
+    }
+
+    /**
+     * A PIN typed at the lock screen. True if Void unlocked — or, for the
+     * duress PIN, was destroyed and is starting again empty, which looks the
+     * same from outside: the lock screen goes away.
+     */
+    suspend fun enterPin(pin: String): Boolean = when (checkPin(pin)) {
+        PinCheck.UNLOCK -> {
+            isLocked = false
+            true
+        }
+        PinCheck.DURESS -> {
+            duress()
+            true
+        }
+        PinCheck.WRONG -> false
+    }
+
+    /**
+     * D-017: the key first — what makes it irreversible — then what the
+     * engine holds, then what is left on disk that could say Void was used.
+     */
+    private suspend fun duress() {
+        KeyVault.destroy(context)
+        runCatching { onEngine { it.duressDestroy() } }
+        shutDown()
+        withContext(Dispatchers.IO) { eraseAfterDuress() }
+        onDuress?.invoke()
+    }
+
+    /**
+     * After the duress PIN: the key and the database are already gone; this
+     * removes what is left — sealed files whose keys went with the database,
+     * and anything opened to view. Tor's state is kept: it says nothing about
+     * the user.
+     */
+    private fun eraseAfterDuress() {
+        File(context.noBackupFilesDir, "data").deleteRecursively()
+        TempFiles.removeAll(context)
+        prefs.clearAfterDuress()
+        Notifier.clearAll(context)
+    }
+
+    /**
+     * Stop ticking and everything in flight, and let what is queued on the
+     * engine finish, before this state is replaced. The engine itself is left
+     * open: a circuit or a file being sealed may still be using it, and after
+     * the duress PIN or a restore it holds nothing worth freeing.
+     */
+    suspend fun shutDown() {
+        stopped = true
+        tickJob?.cancel()
+        reconnectJob?.cancel()
+        progressJob?.cancel()
+        noticeJob?.cancel()
+        for (job in uploads.values) job.transfer?.cancel()
+        for (transfer in downloadHandles.values) transfer.cancel()
+        if (activeCall != null) finishCall(null)
+        ringer.stop()
+        VoicePlayback.stop()
+        ProfilePictures.clear()
+        Thumbnails.clear()
+        VoicePlayback.durations.clear()
+        onEngine { }
+    }
+
+    // --- the app PIN and the duress PIN (D-047) ---------------------------------------------
+
+    /** Set the PIN, keeping or replacing the duress PIN. Returns whether it worked; the two PINs must differ. */
+    suspend fun setPin(pin: String, duress: String?): Boolean {
+        val ok = runCatching { onEngine { it.setPin(pin, duress) } }.isSuccess
+        pinState = onEngine { it.pinState }
+        return ok
+    }
+
+    fun clearPin() {
+        scope.launch {
+            runCatching { onEngine { it.clearPin() } }
+            pinState = onEngine { it.pinState }
+        }
+    }
+
+    /** Check a PIN. Off the engine thread: it takes a second, and messages keep moving meanwhile. */
+    suspend fun checkPin(pin: String): PinCheck = withContext(Dispatchers.Default) { engine.checkPin(pin) }
+
+    // --- the recovery file (D-047) ----------------------------------------------------------
+
+    /** Seal a recovery file under [passphrase]. A second or two of Argon2id, off the main thread. */
+    suspend fun makeRecoveryFile(passphrase: String, includeMessages: Boolean): ByteArray? =
+        try {
+            withContext(Dispatchers.Default) { engine.exportRecoveryFile(passphrase, includeMessages) }
+        } catch (e: VoidException) {
+            lastError = e.message
+            null
+        }
+
+    /** Restore a recovery file over this fresh Void. Returns why it failed, or null. */
+    suspend fun restore(archive: ByteArray, passphrase: String): String? =
+        onRestore?.invoke(archive, passphrase) ?: "Void isn't ready yet."
+
+    // --- verification (FR-DISC-04, FR-DISC-05) -------------------------------------------------
+
     fun handleVerificationResult(fingerprint: ByteArray, matched: Boolean) {
         val key = fingerprint.toHex()
         if (!matched) {
             // See `mismatched`: the pause lasts for this session.
             mismatched.add(key)
-            applyContacts(conversations)
+            rebuildConversations()
             return
         }
         mismatched.remove(key)
@@ -846,21 +1748,17 @@ class AppState(
         }
     }
 
-    // --- calls (D-024, D-028) --------------------------------------------------------
+    // --- calls (D-024, D-028, D-041) --------------------------------------------------------
     //
     // Drained on the same tick as everything else. Polling rather than a
     // callback keeps the JNI boundary one-directional: nothing in Rust ever
-    // calls into the JVM, so no thread's ownership has to be reasoned about
-    // across it.
+    // calls into the JVM.
 
     /**
      * Ask for the disclosure before a call connects, in either direction.
      *
      * Gating both placing *and* answering is deliberate. The costs the
-     * disclosure names — that the other person learns you are online, and that
-     * a call's traffic shape is nothing like messaging's — land on whoever is
-     * on the call, not whoever started it. Warning only the caller would leave
-     * the person answering uninformed about their own exposure.
+     * disclosure names land on whoever is on the call, not whoever started it.
      */
     fun requestCall(fingerprint: ByteArray, video: Boolean = false) {
         if (activeCall != null) return
@@ -869,6 +1767,7 @@ class AppState(
 
     /** Ask for the disclosure before answering. See [requestCall]. */
     fun requestAnswer() {
+        ringer.stop()
         val call = activeCall ?: return
         if (call.phase != CallPhase.INCOMING) return
         pendingDisclosure = PendingCall(call.fingerprint, isAnswering = true, video = call.video)
@@ -907,17 +1806,18 @@ class AppState(
      */
     private fun placeCall(fingerprint: ByteArray, video: Boolean) {
         if (activeCall != null) return
-        val tor = tor ?: run {
+        val tor = torBox.handle ?: run {
             lastError = "Void isn't connected yet. Calls need the network."
             return
         }
+        isCallMinimized = false
         activeCall = CallSession(fingerprint, ByteArray(0), CallRole.CALLER, CallPhase.PUBLISHING, video = video)
         scope.launch {
             val host = withContext(Dispatchers.IO) {
                 runCatching { CallHost.publish(tor, File(context.cacheDir, "call-${System.nanoTime()}").absolutePath) }
                     .getOrNull()
             }
-            if (activeCall?.fingerprint?.contentEquals(fingerprint) != true) {
+            if (activeCall?.fingerprint?.contentEquals(fingerprint) != true || stopped) {
                 host?.release()
                 return@launch
             }
@@ -932,9 +1832,7 @@ class AppState(
                 }
                 val call = activeCall
                 if (call == null || !call.fingerprint.contentEquals(fingerprint)) {
-                    // Hung up while the offer was being queued. The hang-up
-                    // reached the engine first and found no call, so withdraw
-                    // the offer now, or they ring for nobody.
+                    // Hung up while the offer was being queued: withdraw it, or they ring for nobody.
                     onEngine { it.endCall(fingerprint, CallEndReason.HUNG_UP) }
                     return@launch
                 }
@@ -954,13 +1852,12 @@ class AppState(
     private fun waitForCallee(host: CallHost, credentials: Engine.CallCredentials, fingerprint: ByteArray) {
         scope.launch {
             val media = withContext(Dispatchers.IO) { host.accept(credentials) }
-            if (activeCall?.callId?.contentEquals(credentials.callId) != true) {
+            if (activeCall?.callId?.contentEquals(credentials.callId) != true || stopped) {
                 media?.let { it.close(); it.free() }
                 return@launch
             }
             if (media == null) {
                 // Nobody came within the answer window, or the network failed.
-                // A hang-up would already have cleared the call.
                 endCall(CallEndReason.FAILED, "The call couldn't connect.")
                 return@launch
             }
@@ -973,16 +1870,17 @@ class AppState(
     private fun answerCall() {
         val call = activeCall ?: return
         if (call.phase != CallPhase.INCOMING) return
-        val tor = tor ?: run {
+        val tor = torBox.handle ?: run {
             endCall(CallEndReason.FAILED, "Void isn't connected, so it couldn't answer.")
             return
         }
+        Notifier.clearCall(context)
         activeCall = call.copy(phase = CallPhase.CONNECTING)
         scope.launch {
             try {
                 val credentials = onEngine { it.answerCall(call.fingerprint) }
                 val media = withContext(Dispatchers.IO) { CallMedia.connect(tor, credentials) }
-                if (activeCall?.callId?.contentEquals(credentials.callId) != true) {
+                if (activeCall?.callId?.contentEquals(credentials.callId) != true || stopped) {
                     media?.let { it.close(); it.free() }
                     return@launch
                 }
@@ -1001,56 +1899,141 @@ class AppState(
         val audio = CallAudio(context, media)
         audio.onConnected = { scope.launch { mediaConnected(callId, fingerprint, role) } }
         audio.onDropped = { connectionClosed -> scope.launch { mediaDropped(callId, connectionClosed) } }
-        val video = if (media.isVideo) {
-            CallVideo(context, media).also { pictures ->
-                pictures.onRemoteState = { remoteVideo = it }
-                pictures.onRemoteRotation = { remoteRotation = it }
-                audio.afterReceive = { pictures.drainRemote() }
-            }
-        } else {
-            null
-        }
+        // Every call, voice too: a voice call gets pictures the moment either
+        // end turns a camera on (D-041).
+        audio.afterReceive = { videoSlot?.drainRemote() }
         try {
-            audio.start()
+            // A video call is held at arm's length: loudspeaker. A voice call
+            // starts at the ear, with a button to change it.
+            audio.start(speaker = media.isVideo)
         } catch (e: Exception) {
             audio.stop()
             endCall(CallEndReason.FAILED, "The microphone isn't available.")
             return
         }
+        VoicePlayback.stop()
         callAudio = audio
-        if (video != null) {
-            remoteVideo = RemoteVideoState()
-            remoteRotation = 0
+        callMedia = media
+        isSpeaker = audio.isSpeaker
+        isMuted = false
+        sendingVideo = media.isVideo
+        receivingVideo = media.isVideo
+        canTurnOnVideo = media.isVideo
+        if (media.isVideo) {
+            val video = ensureVideo(media)
             video.start(cameraAllowed)
             isCameraOn = video.isCameraOn
-            callVideo = video
         }
-        statsJob?.cancel()
-        statsJob = scope.launch {
-            while (isActive) {
-                delay(1_000)
-                statsTick++
-            }
-        }
+        watchCallStats()
         // Keeps the microphone working when the screen locks or the user
         // switches apps, as a phone call does.
         CallService.start(context)
     }
 
-    /** Turn the camera on or off during a video call; the wire is the same size either way. */
-    fun toggleCamera() {
-        val video = callVideo ?: return
-        video.setCamera(!video.isCameraOn)
-        isCameraOn = video.isCameraOn
+    /** The call's pictures, made the first time either end has video. */
+    private fun ensureVideo(media: CallMedia): CallVideo {
+        callVideo?.let { return it }
+        val pictures = CallVideo(context, media)
+        pictures.onRemoteState = { remoteVideo = it }
+        pictures.onRemoteRotation = { remoteRotation = it }
+        remoteVideo = RemoteVideoState()
+        remoteRotation = 0
+        videoSlot = pictures
+        callVideo = pictures
+        isFrontCamera = pictures.isFrontCamera
+        return pictures
     }
 
-    /** Switch between the front and back cameras. */
-    fun flipCamera() {
-        callVideo?.flipCamera()
+    /** Refresh the call's counts once a second, and notice the other end turning a camera on. */
+    private fun watchCallStats() {
+        statsJob?.cancel()
+        statsJob = scope.launch {
+            var ticks = 0
+            while (isActive) {
+                if (callAudio == null) return@launch
+                if (ticks % 2 == 0) statsTick++
+                ticks++
+                callMedia?.let { media ->
+                    val can = media.isVideo || media.peerCanSwitch
+                    if (can != canTurnOnVideo) canTurnOnVideo = can
+                    if (media.receivesVideo && !receivingVideo) remoteTurnedOnVideo(media)
+                }
+                delay(500)
+            }
+        }
+    }
+
+    /** The other end turned its camera on in a voice call: show its picture. */
+    private fun remoteTurnedOnVideo(media: CallMedia) {
+        ensureVideo(media).startDecoding()
+        receivingVideo = true
+        val call = activeCall ?: return
+        activeCall = call.copy(video = true)
+        showNotice("${name(call.fingerprint.toHex())} turned on their camera.")
     }
 
     /** What the call has carried, for its details. */
     fun callStats(): Pair<CallAudio.Stats?, CallVideo.Stats?> = callAudio?.stats to callVideo?.stats
+
+    /**
+     * Turn the camera on or off. On a voice call whose other end can switch,
+     * first say what turning it on costs. The stream stays the same size on
+     * the wire either way.
+     */
+    fun toggleCamera() {
+        val video = callVideo
+        if (sendingVideo && video != null) {
+            video.setCamera(!video.isCameraOn)
+            isCameraOn = video.isCameraOn
+        } else if (canTurnOnVideo) {
+            askingToTurnOnVideo = true
+        } else {
+            showNotice("They need the latest Void to see video on this call.")
+        }
+    }
+
+    /**
+     * Turn the camera on in a voice call, once the user has read what that
+     * costs (D-041): from then on this end's stream is video-sized.
+     */
+    fun turnOnVideo(cameraGranted: Boolean) {
+        askingToTurnOnVideo = false
+        val media = callMedia ?: return
+        if (activeCall?.phase != CallPhase.ACTIVE) return
+        if (!cameraGranted) {
+            showNotice("Void needs the camera for video. You can allow it in Settings.")
+            return
+        }
+        if (!media.startSendingVideo()) {
+            showNotice("They need the latest Void to see video on this call.")
+            return
+        }
+        val video = ensureVideo(media)
+        video.start(cameraAllowed = true)
+        isCameraOn = video.isCameraOn
+        sendingVideo = true
+        activeCall = activeCall?.copy(video = true)
+        // At arm's length now, as a video call starts.
+        if (!isSpeaker) setSpeaker(true)
+    }
+
+    /** Switch between the front and back cameras. */
+    fun flipCamera() {
+        callVideo?.let {
+            it.flipCamera()
+            isFrontCamera = it.isFrontCamera
+        }
+    }
+
+    fun mute(muted: Boolean) {
+        isMuted = muted
+        callAudio?.muted = muted
+    }
+
+    fun setSpeaker(on: Boolean) {
+        isSpeaker = on
+        callAudio?.isSpeaker = on
+    }
 
     /** The first authenticated frame arrived. For the caller that is the answer. */
     private fun mediaConnected(callId: ByteArray, fingerprint: ByteArray, role: CallRole) {
@@ -1080,7 +2063,12 @@ class AppState(
                 // The engine already answers a second offer "busy"; this is
                 // the UI's own guard on the same rule.
                 if (activeCall != null) return
+                isCallMinimized = false
                 activeCall = CallSession(event.fingerprint, event.callId, CallRole.CALLEE, CallPhase.INCOMING, video = event.video)
+                ringer.start()
+                if (!inForeground) {
+                    Notifier.incomingCall(context, prefs.notificationContent, name(event.fingerprint.toHex()), event.fingerprint.toHex(), event.video)
+                }
             }
             is CallEvent.Answered -> {
                 // Usually the callee's media got here first and the call is
@@ -1093,7 +2081,11 @@ class AppState(
             is CallEvent.Ended -> {
                 if (activeCall?.callId?.contentEquals(event.callId) == true) finishCall(event.reason.plainLanguage)
             }
-            is CallEvent.Missed -> showNotice("Missed call from ${name(event.fingerprint.toHex())}.")
+            is CallEvent.Missed -> {
+                val key = event.fingerprint.toHex()
+                showNotice("Missed call from ${name(key)}.")
+                if (!inForeground) Notifier.missedCall(context, prefs.notificationContent, name(key), key)
+            }
         }
     }
 
@@ -1107,16 +2099,25 @@ class AppState(
     /** Tell the engine, then tear down. The engine clears its own state whether or not the signal gets out. */
     private fun endCall(reason: CallEndReason, summary: String) {
         val call = activeCall ?: return
-        scope.launch { onEngine { it.endCall(call.fingerprint, reason) } }
+        scope.launch { runCatching { onEngine { it.endCall(call.fingerprint, reason) } } }
         finishCall(summary)
     }
 
     /** Tear down local call state. Always safe to call twice. */
-    private fun finishCall(summary: String) {
+    private fun finishCall(summary: String?) {
         statsJob?.cancel()
         statsJob = null
+        ringer.stop()
+        Notifier.clearCall(context)
+        videoSlot = null
         callVideo?.stop()
         callVideo = null
+        callMedia = null
+        sendingVideo = false
+        receivingVideo = false
+        canTurnOnVideo = false
+        isCallMinimized = false
+        askingToTurnOnVideo = false
         isCameraOn = false
         callAudio?.stop()
         callAudio = null
@@ -1124,23 +2125,9 @@ class AppState(
         callHost = null
         activeCall = null
         isMuted = false
+        isSpeaker = false
         CallService.stop(context)
-        showNotice(summary)
-    }
-
-    /**
-     * Whether the microphone is muted.
-     *
-     * Muting stops the microphone, not the emission: silence frames go out on
-     * the same cadence, so a muted call and a talking one are the same shape
-     * on the wire.
-     */
-    var isMuted by mutableStateOf(false)
-        private set
-
-    fun mute(muted: Boolean) {
-        isMuted = muted
-        callAudio?.muted = muted
+        if (summary != null) showNotice(summary)
     }
 
     companion object {

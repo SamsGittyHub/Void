@@ -103,6 +103,64 @@ fun main() {
         reopened.close()
     }
 
+    println("groups, blocking, history (D-035, D-047)")
+    check(engine.groups().isEmpty(), "no groups")
+    expectStatus(VoidStatus.FAILED, "a group of someone who isn't a contact is refused") {
+        engine.createGroup("Nobody's", listOf(ByteArray(32) { 7 }), now)
+    }
+    check(engine.blockedContacts().isEmpty(), "nobody blocked")
+    check(VoidCore.protocolVersion() == 5, "protocol version ${VoidCore.protocolVersion()}")
+    check(engine.ownFingerprint.size == 32, "own fingerprint is 32 bytes")
+    check(engine.profilePictures().isEmpty(), "no profile pictures")
+    check(engine.takeProfileChanges().isEmpty(), "no profile changes")
+    engine.sweepAttachments()
+    check(true, "sweeping attachments with none is fine")
+    check(engine.pendingRecords(ByteArray(32)) == 0, "nothing pending for a stranger")
+    check(!engine.heardFrom(ByteArray(32)), "nothing heard from a stranger")
+
+    println("the PIN, history and the recovery file, on a stored engine")
+    val pinDir = Files.createTempDirectory("void-kotlin-pin").toFile()
+    val pinKey = Random.nextBytes(32)
+    val stored = Engine.open(File(pinDir, "data"), pinKey.copyOf(), VaultBacking.TEE, System.currentTimeMillis())
+    check(stored.pinState == PinState(false, false), "no PIN at first")
+    check(stored.checkPin("2468") == PinCheck.WRONG, "with no PIN set, any PIN is wrong")
+    stored.setPin("2468", null)
+    check(stored.pinState == PinState(true, false), "PIN set")
+    check(stored.checkPin("2468") == PinCheck.UNLOCK, "the PIN unlocks")
+    check(stored.checkPin("1357") == PinCheck.WRONG, "another PIN does not")
+    stored.setPin("2468", "9753")
+    check(stored.pinState == PinState(true, true), "duress PIN set")
+    check(stored.checkPin("9753") == PinCheck.DURESS, "the duress PIN is recognised")
+    expectStatus(VoidStatus.FAILED, "the same PIN twice is refused") { stored.setPin("1111", "1111") }
+    stored.clearPin()
+    check(stored.pinState == PinState(false, false), "PIN cleared, duress PIN with it")
+    check(stored.retention == RetentionPolicy.THIRTY_DAYS, "history kept thirty days by default")
+    stored.setRetention(RetentionPolicy.ONE_WEEK, now)
+    check(stored.retention == RetentionPolicy.ONE_WEEK, "history setting changed")
+    stored.setInviteName("Restored Robin")
+    val storedWords = stored.fingerprintWords
+    val archive = stored.exportRecoveryFile("correct horse battery staple", includeMessages = true)
+    check(archive.size > 100, "recovery file made (${archive.size} bytes)")
+    stored.close()
+    val freshDir = File(Files.createTempDirectory("void-kotlin-restore").toFile(), "data")
+    val freshKey = Random.nextBytes(32)
+    Engine.open(freshDir, freshKey.copyOf(), VaultBacking.TEE, System.currentTimeMillis()).close()
+    expectStatus(VoidStatus.BAD_PASSPHRASE, "a wrong passphrase is refused") {
+        Engine.restore(freshDir, freshKey.copyOf(), VaultBacking.TEE, archive, "wrong horse", System.currentTimeMillis())
+    }
+    val restored = Engine.restore(
+        freshDir, freshKey.copyOf(), VaultBacking.TEE, archive, "correct horse battery staple", System.currentTimeMillis(),
+    )
+    check(restored.fingerprintWords == storedWords, "the restored Void has the same identity")
+    check(restored.inviteName == "Restored Robin", "and its settings")
+    check(restored.retention == RetentionPolicy.ONE_WEEK, "and its history setting")
+    restored.close()
+    run {
+        val reopened = Engine.open(freshDir, freshKey.copyOf(), VaultBacking.TEE, System.currentTimeMillis())
+        check(reopened.fingerprintWords == storedWords, "and it opens again as itself")
+        reopened.close()
+    }
+
     println("parsers")
     val reader = ByteReader(byteArrayOf(1, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 0xff.toByte()))
     check(reader.u8() == 1, "u8")
@@ -113,6 +171,34 @@ fun main() {
     check(lying.u32()?.let { lying.string(it.toInt()) } == null, "a length longer than the buffer is refused")
     check(CallEvent.parseAll(byteArrayOf(1, 2, 3)).isEmpty(), "a truncated call event parses to nothing")
     check(ContactEvent.parseAll(ByteArray(10)).isEmpty(), "a truncated contact event parses to nothing")
+    run {
+        fun event(kind: Int, fp: Byte) = byteArrayOf(kind.toByte()) + ByteArray(16) + ByteArray(32) { fp } +
+            byteArrayOf(0, 0) + byteArrayOf(0, 0, 0, 0)
+        val events = ContactEvent.parseAll(event(7, 1) + event(8, 2) + event(9, 0) + event(42, 0) + event(7, 3))
+        check(events.size == 4, "contact events 7, 8, 9 parse, and an unknown kind is skipped (${events.size})")
+        check((events[0] as? ContactEvent.Confirmed)?.fingerprint?.get(0) == 1.toByte(), "confirmed")
+        check((events[1] as? ContactEvent.Changed)?.fingerprint?.get(0) == 2.toByte(), "changed")
+        check(events[2] == ContactEvent.HistoryChanged, "history changed")
+        check((events[3] as? ContactEvent.Confirmed)?.fingerprint?.get(0) == 3.toByte(), "the event after it")
+    }
+    run {
+        fun le(value: Long, bytes: Int) = ByteArray(bytes) { ((value shr (8 * it)) and 0xff).toByte() }
+        fun message(id: Long, text: String, group: ByteArray): ByteArray {
+            val body = text.toByteArray()
+            return le(id, 8) + byteArrayOf(2, 4) + le(1_700_000_000, 8) + le(body.size.toLong(), 4) + body +
+                byteArrayOf(0) + group
+        }
+        val author = "Ada".toByteArray()
+        val buffer = message(1, "plain", byteArrayOf(0)) +
+            message(2, "Ada added Cal", byteArrayOf(1)) +
+            message(3, "hello all", byteArrayOf(2) + ByteArray(32) { 9 } + le(author.size.toLong(), 2) + author) +
+            message(4, "after", byteArrayOf(0))
+        val history = StoredMessage.parseAll(buffer)
+        check(history.map { it.id } == listOf(1L, 2L, 3L, 4L), "every message of a history parses (${history.map { it.id }})")
+        check(history[1].isNotice && history[1].author == null, "a group notice")
+        check(history[2].author?.name == "Ada" && history[2].author?.fingerprint?.get(0) == 9.toByte(), "a group post's author")
+        check(!history[3].isNotice && history[3].text == "after", "the message after a group post")
+    }
 
     println(if (failures == 0) "ALL PASSED" else "$failures FAILED")
     exitProcess(if (failures == 0) 0 else 1)

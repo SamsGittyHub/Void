@@ -22,11 +22,23 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
+    <!-- FR-NOTIF-06: Void's own notifications, made on the phone while it
+         runs. Asked for once, after onboarding; nothing goes through Google's
+         push service, which Void does not use. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- D-047: locking again asks for the fingerprint, face or screen lock. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- An incoming call buzzes while Void is open. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <application
         android:name="app.void.VoidApplication"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="false"
         android:label="Void"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.Void"
         android:hardwareAccelerated="true">
         <!-- android:allowBackup="false" is FR-STOR-05's Android counterpart
@@ -43,15 +55,42 @@
              app.void` declaration. A relative name here previously pointed
              the manifest at app.voidmessenger.MainActivity, which doesn't
              exist, and the app failed to launch. -->
+        <!-- singleTask: a link or a notification tap reaches the Void already
+             open, through onNewIntent, rather than starting a second one.
+             configChanges: what is open — a chat, a screen over it, what was
+             typed — lives in the composition, so turning the phone or
+             switching between light and dark must not rebuild the activity. -->
         <activity
             android:name="app.void.MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- An invitation link, `void://…`, tapped anywhere. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="void" />
+            </intent-filter>
         </activity>
+
+        <!-- Hands a plain copy of a file to another app — to open, share, or
+             for the camera to write into — and only files under the cache's
+             void-temp folder, which Void empties when the user comes back. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <service
             android:name="app.void.CallService"

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The status-bar icon for Void's notifications: its ring, in white, as
+     Android requires (it tints it). Nothing in it says what arrived. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M12,2A10,10 0 1,1 12,22A10,10 0 1,1 12,2ZM12,4.9A7.1,7.1 0 1,0 12,19.1A7.1,7.1 0 1,0 12,4.9Z" />
+</vector>

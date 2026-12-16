@@ -371,6 +371,129 @@ object VoidCore {
 
     /** Write an attachment out in the clear to [destPath]. Returns the [VoidStatus] ordinal. */
     @JvmStatic external fun engineAttachmentExport(engineHandle: Long, id: ByteArray, destPath: String): Int
+
+    /** Remove sealed copies no message points at any more. Returns the [VoidStatus] ordinal. */
+    @JvmStatic external fun sweepAttachments(engineHandle: Long): Int
+
+    // --- groups (D-035) ------------------------------------------------------
+    //
+    // A group's messages are sent and listed under its 32-byte id exactly as a
+    // contact's are under their fingerprint: [send], [messages] and
+    // [engineSendAttachment] take either.
+
+    /** The groups this device knows; parse with [GroupSummary.parseAll]. */
+    @JvmStatic external fun groups(engineHandle: Long): ByteArray
+
+    /** Make a group of the user and the contacts packed in [members]; its id goes into [outId]. Returns the [VoidStatus] ordinal. */
+    @JvmStatic external fun createGroup(engineHandle: Long, name: String, members: ByteArray, now: Long, outId: ByteArray): Int
+
+    /** Everyone but the user, packed. Returns the [VoidStatus] ordinal. */
+    @JvmStatic external fun setGroupMembers(engineHandle: Long, id: ByteArray, members: ByteArray, now: Long): Int
+
+    @JvmStatic external fun renameGroup(engineHandle: Long, id: ByteArray, name: String, now: Long): Int
+
+    @JvmStatic external fun leaveGroup(engineHandle: Long, id: ByteArray, now: Long): Int
+
+    // --- connecting (D-038) ----------------------------------------------------
+
+    /** [confirmInvite] for someone already a contact, once the user said to connect again. */
+    @JvmStatic external fun confirmInviteAgain(
+        engineHandle: Long,
+        fetchId: ByteArray,
+        localName: String,
+        firstMessage: String,
+        now: Long,
+    ): NativeStartResult?
+
+    /** Records still to leave this phone for one contact, or -1. */
+    @JvmStatic external fun pendingRecords(engineHandle: Long, fingerprint: ByteArray): Int
+
+    /** 1 if anything has arrived from this contact on the session the user sends on, 0 if not, -1 on error. */
+    @JvmStatic external fun heardFrom(engineHandle: Long, fingerprint: ByteArray): Int
+
+    // --- removing and blocking, history, timers (D-047) ------------------------
+
+    @JvmStatic external fun removeContact(engineHandle: Long, fingerprint: ByteArray, deleteHistory: Boolean): Int
+
+    @JvmStatic external fun blockContact(engineHandle: Long, fingerprint: ByteArray, deleteHistory: Boolean, now: Long): Int
+
+    @JvmStatic external fun unblockContact(engineHandle: Long, fingerprint: ByteArray): Int
+
+    /** Repeated `(fingerprint: 32, u64 LE blocked_at, u16 LE name length, name)`. */
+    @JvmStatic external fun blockedContacts(engineHandle: Long): ByteArray
+
+    /** [RetentionPolicy.code], or 0. */
+    @JvmStatic external fun retention(engineHandle: Long): Int
+
+    @JvmStatic external fun setRetention(engineHandle: Long, code: Int, now: Long): Int
+
+    /** [DisappearingTimer.code], for both people in the conversation. */
+    @JvmStatic external fun setDisappearingTimer(engineHandle: Long, fingerprint: ByteArray, code: Int, now: Long): Int
+
+    // --- the app PIN and the duress PIN (D-047) -------------------------------
+
+    /** Bit 0: a PIN is set; bit 1: a duress PIN too. */
+    @JvmStatic external fun pinState(engineHandle: Long): Int
+
+    /** An empty [duress] sets none. About a second: never on the main thread. */
+    @JvmStatic external fun setPin(engineHandle: Long, unlock: ByteArray, duress: ByteArray): Int
+
+    @JvmStatic external fun clearPin(engineHandle: Long): Int
+
+    /** [PinOutcome]'s ordinal. About a second, whatever the PIN. */
+    @JvmStatic external fun checkPin(engineHandle: Long, pin: ByteArray): Int
+
+    // --- the recovery file (D-047) -----------------------------------------------
+
+    /** A sealed recovery file, or empty; `outStatus[0]` gets the [VoidStatus] ordinal. */
+    @JvmStatic external fun engineExport(
+        engineHandle: Long,
+        passphrase: ByteArray,
+        includeMessages: Boolean,
+        outStatus: IntArray,
+    ): ByteArray
+
+    /** Restore over a fresh, unused Void; the handle, or 0 with `outStatus[0]` saying why. */
+    @JvmStatic external fun engineImport(
+        dataDir: String,
+        kek: ByteArray,
+        backing: Int,
+        archive: ByteArray,
+        passphrase: ByteArray,
+        nowMs: Long,
+        outStatus: IntArray,
+    ): Long
+
+    // --- profile pictures (D-042) ----------------------------------------------
+
+    /** This user's 32-byte fingerprint, or empty. */
+    @JvmStatic external fun ownFingerprint(engineHandle: Long): ByteArray
+
+    /** An uploaded attachment as the user's picture, or 0 to remove it. Returns the [VoidStatus] ordinal. */
+    @JvmStatic external fun setProfilePicture(engineHandle: Long, attachmentHandle: Long, now: Long): Int
+
+    /** Send the user's picture to one contact just made. */
+    @JvmStatic external fun sendProfilePicture(engineHandle: Long, fingerprint: ByteArray, now: Long): Int
+
+    /** 49-byte entries: owner (32), attachment id (16), 1 if held here. */
+    @JvmStatic external fun profilePictures(engineHandle: Long): ByteArray
+
+    /** Fingerprints, 32 bytes each, whose picture changed since last asked. */
+    @JvmStatic external fun takeProfileChanges(engineHandle: Long): ByteArray
+
+    // --- switching a voice call to video (D-041) ---------------------------------
+
+    @JvmStatic external fun callMediaPeerCanSwitch(mediaHandle: Long): Boolean
+
+    /** The [VoidStatus] ordinal: OK once under way, FAILED if they can't take it. */
+    @JvmStatic external fun callVideoStartSending(mediaHandle: Long): Int
+
+    @JvmStatic external fun callMediaSendsVideo(mediaHandle: Long): Boolean
+
+    @JvmStatic external fun callMediaReceivesVideo(mediaHandle: Long): Boolean
+
+    /** The protocol version number, for the about screen. */
+    @JvmStatic external fun protocolVersion(): Int
 }
 
 // --- parsing -----------------------------------------------------------------
@@ -452,6 +575,15 @@ sealed class ContactEvent {
     /** An invitation the user opened could not be used. */
     class InviteFailed(val fetchId: ByteArray, val reason: InviteFailure) : ContactEvent()
 
+    /** A contact confirmed the session the user sends on: whoever the user connected with has them now (D-038). */
+    class Confirmed(val fingerprint: ByteArray) : ContactEvent()
+
+    /** Something shown about a contact changed: they set the disappearing timer (D-047). */
+    class Changed(val fingerprint: ByteArray) : ContactEvent()
+
+    /** Messages were deleted — expired, or a history cleared (D-047). */
+    data object HistoryChanged : ContactEvent()
+
     companion object {
         /** Layout documented on `void_ffi::void_engine_take_contact_events`. */
         fun parseAll(buf: ByteArray): List<ContactEvent> {
@@ -471,7 +603,12 @@ sealed class ContactEvent {
                         4 -> InviteFailed(id, InviteFailure.EXPIRED)
                         5 -> InviteFailed(id, InviteFailure.INVALID)
                         6 -> InviteFailed(id, InviteFailure.TIMED_OUT)
-                        else -> return out
+                        7 -> Confirmed(fingerprint)
+                        8 -> Changed(fingerprint)
+                        9 -> HistoryChanged
+                        // A kind from a newer core: every event is the same
+                        // shape, so skip it and keep the rest.
+                        else -> continue
                     },
                 )
             }
@@ -495,12 +632,23 @@ data class AttachmentInfo(
     val key: String get() = id.toHex()
     val isImage: Boolean get() = mime.startsWith("image/")
     val isVideo: Boolean get() = mime.startsWith("video/")
+    val isAudio: Boolean get() = mime.startsWith("audio/")
 
     override fun equals(other: Any?): Boolean =
         other is AttachmentInfo && id.contentEquals(other.id) && isLocal == other.isLocal &&
             name == other.name && size == other.size
 
     override fun hashCode(): Int = id.contentHashCode() * 31 + isLocal.hashCode()
+}
+
+/** Who wrote a message in a group. */
+class MessageAuthor(val fingerprint: ByteArray, val name: String) {
+    val key: String get() = fingerprint.toHex()
+
+    override fun equals(other: Any?): Boolean =
+        other is MessageAuthor && fingerprint.contentEquals(other.fingerprint) && name == other.name
+
+    override fun hashCode(): Int = fingerprint.contentHashCode() * 31 + name.hashCode()
 }
 
 /** One message from the stored history. */
@@ -513,6 +661,10 @@ data class StoredMessage(
     /** The message, or a file's caption. */
     val text: String,
     val attachment: AttachmentInfo? = null,
+    /** In a group, who wrote it. */
+    val author: MessageAuthor? = null,
+    /** A line about a group itself — "Ada added Cal" — not something said. */
+    val isNotice: Boolean = false,
 ) {
     companion object {
         /** Layout documented on `void_ffi::void_engine_messages`. */
@@ -539,7 +691,26 @@ data class StoredMessage(
                 } else if (kind != 0) {
                     break
                 }
-                out.add(StoredMessage(id, direction == 1, DeliveryState.fromCode(delivery), timestamp, text, attachment))
+                // 0 an ordinary message, 1 a notice about a group, 2 a group
+                // post followed by its author (D-035).
+                val group = reader.u8() ?: break
+                var author: MessageAuthor? = null
+                when (group) {
+                    0, 1 -> {}
+                    2 -> {
+                        val fingerprint = reader.bytes(32) ?: break
+                        val name = reader.u16()?.let { reader.string(it) } ?: break
+                        author = MessageAuthor(fingerprint, name)
+                    }
+                    else -> break
+                }
+                val notice = group == 1
+                out.add(
+                    StoredMessage(
+                        id, direction == 1, DeliveryState.fromCode(delivery), timestamp, text, attachment,
+                        author = author, isNotice = notice,
+                    ),
+                )
             }
             return out
         }
@@ -672,7 +843,7 @@ class NativeTickResult(val outcome: Int, val messages: ByteArray)
 /** Mirrors `void_ffi::VoidStatus`. */
 enum class VoidStatus {
     OK, BAD_ARGUMENT, FAILED, OFFLINE, KEY_CHANGED, LOCKED, INTERNAL, EXPIRED, ALREADY_CONNECTED, OWN_INVITE,
-    WRONG_RELAY, TOO_LARGE, CANCELLED;
+    WRONG_RELAY, TOO_LARGE, CANCELLED, NOT_IN_GROUP, BLOCKED, BAD_PASSPHRASE;
 
     companion object {
         fun from(ordinal: Int): VoidStatus = entries.getOrElse(ordinal) { FAILED }
@@ -775,9 +946,9 @@ enum class DeliveryState {
     }
 }
 
-/** Retention policy (FR-STOR-04). */
-enum class RetentionPolicy {
-    ONE_DAY, ONE_WEEK, THIRTY_DAYS, ONE_YEAR, FOREVER;
+/** Retention policy (FR-STOR-04). [code] is the core's (`void_engine_set_retention`). */
+enum class RetentionPolicy(val code: Int) {
+    ONE_DAY(1), ONE_WEEK(2), THIRTY_DAYS(3), ONE_YEAR(4), FOREVER(5);
 
     val label: String
         get() = when (this) {
@@ -811,5 +982,143 @@ enum class RetentionPolicy {
 
         /** FR-STOR-04's default. */
         val default: RetentionPolicy = THIRTY_DAYS
+
+        fun fromCode(code: Int): RetentionPolicy? = entries.firstOrNull { it.code == code }
     }
 }
+
+/** A conversation's disappearing-message timer (FR-MSG-09, D-047). [code] is the core's. */
+enum class DisappearingTimer(val code: Int) {
+    OFF(0), ONE_HOUR(1), ONE_DAY(2), ONE_WEEK(3), THIRTY_DAYS(4);
+
+    val label: String
+        get() = when (this) {
+            OFF -> "Off"
+            ONE_HOUR -> "1 hour"
+            ONE_DAY -> "1 day"
+            ONE_WEEK -> "1 week"
+            THIRTY_DAYS -> "30 days"
+        }
+
+    companion object {
+        /** Shortest first, off last — the same order as the history setting. */
+        val ordered: List<DisappearingTimer> = listOf(ONE_HOUR, ONE_DAY, ONE_WEEK, THIRTY_DAYS, OFF)
+
+        fun fromCode(code: Int): DisappearingTimer = entries.firstOrNull { it.code == code } ?: OFF
+    }
+}
+
+// --- groups (D-035) ------------------------------------------------------------
+
+class GroupMember(val fingerprint: ByteArray, val name: String, val isContact: Boolean) {
+    val key: String get() = fingerprint.toHex()
+
+    override fun equals(other: Any?): Boolean =
+        other is GroupMember && fingerprint.contentEquals(other.fingerprint) && name == other.name &&
+            isContact == other.isContact
+
+    override fun hashCode(): Int = fingerprint.contentHashCode() * 31 + name.hashCode()
+}
+
+/** A group conversation, as the core describes it. */
+class GroupSummary(
+    val id: ByteArray,
+    val name: String,
+    /** Whether the user is still in it. */
+    val isActive: Boolean,
+    /** Whether the user made it, and so can rename it and change members. */
+    val isAdmin: Boolean,
+    /** The admin first. */
+    val members: List<GroupMember>,
+) {
+    val key: String get() = id.toHex()
+
+    /** Its name, or — for one made without a name — who is in it. */
+    val title: String
+        get() {
+            if (name.isNotEmpty()) return name
+            val others = members.filter { it.name != "You" }.map { it.name }
+            return if (others.isEmpty()) "Group" else others.joinToString(", ")
+        }
+
+    /** How many are in it, or that the user left — words, not only a colour (FR-UI-03). */
+    val description: String
+        get() = when {
+            !isActive -> "You left this group"
+            members.size == 1 -> "1 member"
+            else -> "${members.size} members"
+        }
+
+    override fun equals(other: Any?): Boolean =
+        other is GroupSummary && id.contentEquals(other.id) && name == other.name && isActive == other.isActive &&
+            isAdmin == other.isAdmin && members == other.members
+
+    override fun hashCode(): Int = id.contentHashCode()
+
+    companion object {
+        /** Layout documented on `void_ffi::void_engine_groups`. */
+        fun parseAll(buf: ByteArray): List<GroupSummary> {
+            val reader = ByteReader(buf)
+            val out = mutableListOf<GroupSummary>()
+            while (!reader.isAtEnd) {
+                val id = reader.bytes(32) ?: break
+                val flags = reader.u8() ?: break
+                val name = reader.u16()?.let { reader.string(it) } ?: break
+                val count = reader.u8() ?: break
+                val members = mutableListOf<GroupMember>()
+                repeat(count) {
+                    val fingerprint = reader.bytes(32) ?: return out
+                    val contact = reader.u8() ?: return out
+                    val memberName = reader.u16()?.let { reader.string(it) } ?: return out
+                    members.add(GroupMember(fingerprint, memberName, contact == 1))
+                }
+                out.add(GroupSummary(id, name, flags and 1 != 0, flags and 2 != 0, members))
+            }
+            return out
+        }
+    }
+}
+
+/** Someone the user blocked (D-047). */
+class BlockedContact(val fingerprint: ByteArray, val name: String, val blockedAtSeconds: Long) {
+    val key: String get() = fingerprint.toHex()
+
+    companion object {
+        fun parseAll(buf: ByteArray): List<BlockedContact> {
+            val reader = ByteReader(buf)
+            val out = mutableListOf<BlockedContact>()
+            while (!reader.isAtEnd) {
+                val fingerprint = reader.bytes(32) ?: break
+                val at = reader.u64() ?: break
+                val name = reader.u16()?.let { reader.string(it) } ?: break
+                out.add(BlockedContact(fingerprint, name, at))
+            }
+            return out
+        }
+    }
+}
+
+/** A profile picture this device knows of (D-042): whose, and the attachment that holds it. */
+class ProfilePicture(val owner: ByteArray, val id: ByteArray, val isLocal: Boolean) {
+    val ownerKey: String get() = owner.toHex()
+
+    companion object {
+        fun parseAll(buf: ByteArray): List<ProfilePicture> {
+            val reader = ByteReader(buf)
+            val out = mutableListOf<ProfilePicture>()
+            while (!reader.isAtEnd) {
+                val owner = reader.bytes(32) ?: break
+                val id = reader.bytes(16) ?: break
+                val local = reader.u8() ?: break
+                out.add(ProfilePicture(owner, id, local == 1))
+            }
+            return out
+        }
+    }
+}
+
+/** Whether a PIN is set, and a duress PIN with it (D-047). */
+data class PinState(val hasPin: Boolean, val hasDuressPin: Boolean)
+
+/** What a PIN typed at the lock screen is. */
+enum class PinCheck { UNLOCK, DURESS, WRONG }
