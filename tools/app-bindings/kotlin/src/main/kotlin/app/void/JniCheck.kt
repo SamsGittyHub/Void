@@ -36,7 +36,7 @@ fun main() {
     check(engine.takeCallEvents().isEmpty(), "no call events")
     check(engine.tick(now * 1000) == Engine.TickResult.Offline, "tick without a transport reports offline")
     check(!engine.protectionAcknowledged, "protection not yet acknowledged")
-    check(VoidCore.protocolId().startsWith("void/v3/"), "protocol id: ${VoidCore.protocolId()}")
+    check(VoidCore.protocolId().startsWith("void/v5/"), "protocol id: ${VoidCore.protocolId()}")
     check(VoidCore.callPort() == 9999 && VoidCore.callFrameMs() == 20L, "call constants")
     check(VoidCore.textCallDisclosure().isNotEmpty(), "call disclosure text")
 

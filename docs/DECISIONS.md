@@ -2091,7 +2091,8 @@ builds for iOS; CI's iOS job fails if an update brings the newer libc back
 first.
 
 **Keeping it that way.** `.github/dependabot.yml` asks weekly for Cargo
-updates, with Arti's crates grouped so a release arrives as one pull request;
+updates, with Arti's crates grouped so a release arrives as one pull request,
+and leaves alone what is held above and `rusqlite`, which moves with Arti;
 `.github/workflows/audit.yml` runs `cargo audit` every day against the
 advisory database, so an advisory published between pushes still shows up.
 Arti releases about monthly; each one is read for onion-service changes

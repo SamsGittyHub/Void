@@ -23,6 +23,22 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # D-046: libc 0.2.190 and later gate PROC_PIDLISTFDS to macOS, which
+      # breaks sysinfo 0.38 (tor-memquota) on iOS. libc is held at 0.2.189,
+      # with the last getrandom, mio and socket2 that accept it. Lift these
+      # when Arti's tree moves to a sysinfo that builds for iOS.
+      - dependency-name: "libc"
+        versions: [">=0.2.190"]
+      - dependency-name: "getrandom"
+        versions: [">0.4.3"]
+      - dependency-name: "mio"
+        versions: [">1.2.4"]
+      - dependency-name: "socket2"
+        versions: [">0.6.5"]
+      # void-tor pins rusqlite to the version Arti uses, so that `bundled`
+      # applies to Arti's copy too: it moves with Arti, by hand.
+      - dependency-name: "rusqlite"
   - package-ecosystem: github-actions
     directory: /
     schedule:

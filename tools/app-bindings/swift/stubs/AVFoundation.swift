@@ -125,6 +125,11 @@ open class AVAudioEngine: NSObject {
     open func prepare() {}
     open func start() throws {}
     open func stop() {}
+    open var isRunning: Bool { false }
+}
+
+extension NSNotification.Name {
+    public static let AVAudioEngineConfigurationChange = NSNotification.Name("AVAudioEngineConfigurationChangeNotification")
 }
 
 open class AVAudioSession: NSObject {
@@ -134,6 +139,7 @@ open class AVAudioSession: NSObject {
         public let rawValue: UInt
         public init(rawValue: UInt) { self.rawValue = rawValue }
         public static let allowBluetooth = CategoryOptions(rawValue: 4)
+        public static let allowBluetoothA2DP = CategoryOptions(rawValue: 32)
     }
     public struct SetActiveOptions: OptionSet {
         public let rawValue: UInt
@@ -142,11 +148,14 @@ open class AVAudioSession: NSObject {
     }
     public enum RecordPermission: UInt { case undetermined = 1970168948, denied = 1684369017, granted = 1735552628 }
     public enum InterruptionType: UInt { case began = 1, ended = 0 }
+    public enum PortOverride: UInt { case none = 0, speaker = 1936747378 }
     public static let interruptionNotification = Notification.Name("AVAudioSessionInterruptionNotification")
+    public static let mediaServicesWereResetNotification = Notification.Name("AVAudioSessionMediaServicesWereResetNotification")
 
     open class func sharedInstance() -> AVAudioSession { fatalError() }
     open func setCategory(_ category: Category, mode: Mode, options: CategoryOptions = []) throws {}
     open func setActive(_ active: Bool, options: SetActiveOptions = []) throws {}
+    open func overrideOutputAudioPort(_ portOverride: PortOverride) throws {}
     open var recordPermission: RecordPermission { .undetermined }
     open func requestRecordPermission(_ response: @escaping (Bool) -> Void) {}
 }
