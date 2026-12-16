@@ -2048,3 +2048,833 @@ pub extern "system" fn Java_app_void_VoidCore_engineAttachmentExport(
 fn to_jbytes(bytes: &[u8]) -> Vec<i8> {
     bytes.iter().map(|b| *b as i8).collect()
 }
+
+// --- groups, managing contacts, the PIN, the recovery file, profile
+// pictures, and switching a voice call to video (D-035, D-041, D-042, D-047) ---
+//
+// The rest of void-ffi, wrapped the same way. Statuses cross as the
+// `VoidStatus` ordinal; 32-byte results go into an array the caller made,
+// so no new result class is needed — nothing here for R8 to strip.
+
+/// Wipe a buffer that held a PIN, a passphrase or a key.
+fn wipe(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        *b = 0;
+    }
+    std::hint::black_box(&bytes);
+}
+
+/// A 32-byte fingerprint or group id from Kotlin, or `None` for any other
+/// length.
+fn read_id32(env: &mut JNIEnv, arr: &JByteArray) -> Option<[u8; 32]> {
+    read_bytes(env, arr).try_into().ok()
+}
+
+/// Write `bytes` into the start of a Kotlin array the caller allocated.
+fn write_out(env: &mut JNIEnv, out: &JByteArray, bytes: &[u8]) -> bool {
+    env.set_byte_array_region(out, 0, &to_jbytes(bytes)).is_ok()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_protocolVersion(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    guard(0, || jint::from(void_ffi::void_protocol_version()))
+}
+
+/// The groups this device knows. Layout on `void_ffi::void_engine_groups`.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_groups(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+) -> jbyteArray {
+    let env = &mut env;
+    guard(std::ptr::null_mut(), || unsafe {
+        if engine == 0 {
+            return bytes_to_jbytearray(env, empty_bytes());
+        }
+        bytes_to_jbytearray(
+            env,
+            void_ffi::void_engine_groups(engine as *const VoidEngine),
+        )
+    })
+}
+
+/// Make a group of the user and the contacts whose fingerprints are packed in
+/// `members`. Writes its 32-byte id to `outId`. Returns the `VoidStatus`.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_createGroup(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    name: JString,
+    members: JByteArray,
+    now: jlong,
+    out_id: JByteArray,
+) -> jint {
+    let env = &mut env;
+    guard(VoidStatus::Internal as jint, || {
+        let name = read_string(env, &name);
+        let members = read_bytes(env, &members);
+        let Ok(name_c) = std::ffi::CString::new(name) else {
+            return VoidStatus::BadArgument as jint;
+        };
+        if engine == 0 || members.len() % 32 != 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        let mut id = [0u8; 32];
+        let status = unsafe {
+            void_ffi::void_engine_create_group(
+                engine as *mut VoidEngine,
+                name_c.as_ptr(),
+                if members.is_empty() {
+                    std::ptr::null()
+                } else {
+                    members.as_ptr()
+                },
+                members.len() / 32,
+                now as u64,
+                id.as_mut_ptr(),
+            )
+        };
+        if status == VoidStatus::Ok && !write_out(env, &out_id, &id) {
+            return VoidStatus::Internal as jint;
+        }
+        status as jint
+    })
+}
+
+/// Set who is in a group the user made: everyone but the user, packed.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_setGroupMembers(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    id: JByteArray,
+    members: JByteArray,
+    now: jlong,
+) -> jint {
+    let env = &mut env;
+    guard(VoidStatus::Internal as jint, || {
+        let id = read_id32(env, &id);
+        let members = read_bytes(env, &members);
+        let Some(id) = id else {
+            return VoidStatus::BadArgument as jint;
+        };
+        if engine == 0 || members.len() % 32 != 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        unsafe {
+            void_ffi::void_engine_set_group_members(
+                engine as *mut VoidEngine,
+                id.as_ptr(),
+                if members.is_empty() {
+                    std::ptr::null()
+                } else {
+                    members.as_ptr()
+                },
+                members.len() / 32,
+                now as u64,
+            ) as jint
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_renameGroup(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    id: JByteArray,
+    name: JString,
+    now: jlong,
+) -> jint {
+    let env = &mut env;
+    guard(VoidStatus::Internal as jint, || {
+        let id = read_id32(env, &id);
+        let name = read_string(env, &name);
+        let (Some(id), Ok(name_c)) = (id, std::ffi::CString::new(name)) else {
+            return VoidStatus::BadArgument as jint;
+        };
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        unsafe {
+            void_ffi::void_engine_rename_group(
+                engine as *mut VoidEngine,
+                id.as_ptr(),
+                name_c.as_ptr(),
+                now as u64,
+            ) as jint
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_leaveGroup(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    id: JByteArray,
+    now: jlong,
+) -> jint {
+    let env = &mut env;
+    guard(VoidStatus::Internal as jint, || {
+        let Some(id) = read_id32(env, &id) else {
+            return VoidStatus::BadArgument as jint;
+        };
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        unsafe {
+            void_ffi::void_engine_leave_group(engine as *mut VoidEngine, id.as_ptr(), now as u64)
+                as jint
+        }
+    })
+}
+
+/// `void_ffi::void_engine_confirm_invite_again`: connect with someone who is
+/// already a contact, once the user has said to. Same result as
+/// `confirmInvite`.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_confirmInviteAgain<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    engine_handle: jlong,
+    fetch_id: JByteArray<'a>,
+    local_name: JString<'a>,
+    first_message: JString<'a>,
+    now: jlong,
+) -> JObject<'a> {
+    let env = &mut env;
+    guard(JObject::null(), || {
+        let id = read_bytes(env, &fetch_id);
+        let local_name = read_string(env, &local_name);
+        let first_message = read_string(env, &first_message);
+        let (Ok(name_c), Ok(msg_c)) = (
+            std::ffi::CString::new(local_name),
+            std::ffi::CString::new(first_message),
+        ) else {
+            return status_with_bytes(
+                env,
+                "app/void/NativeStartResult",
+                VoidStatus::BadArgument,
+                &[],
+            );
+        };
+        if id.len() != 16 || engine_handle == 0 {
+            return status_with_bytes(
+                env,
+                "app/void/NativeStartResult",
+                VoidStatus::BadArgument,
+                &[],
+            );
+        }
+        let mut fingerprint = [0u8; 32];
+        let status = unsafe {
+            void_ffi::void_engine_confirm_invite_again(
+                engine_handle as *mut VoidEngine,
+                id.as_ptr(),
+                name_c.as_ptr(),
+                msg_c.as_ptr(),
+                now as u64,
+                fingerprint.as_mut_ptr(),
+            )
+        };
+        let out: &[u8] = if status == VoidStatus::Ok {
+            &fingerprint
+        } else {
+            &[]
+        };
+        status_with_bytes(env, "app/void/NativeStartResult", status, out)
+    })
+}
+
+/// Records still to leave this phone for one contact, or -1.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_pendingRecords(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    fingerprint: JByteArray,
+) -> jint {
+    let env = &mut env;
+    guard(-1, || {
+        let Some(fp) = read_id32(env, &fingerprint) else {
+            return -1;
+        };
+        if engine == 0 {
+            return -1;
+        }
+        unsafe { void_ffi::void_engine_pending_records(engine as *const VoidEngine, fp.as_ptr()) }
+    })
+}
+
+/// 1 if anything from this contact has arrived on the session the user sends
+/// on, 0 if not, -1 on a bad argument.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_heardFrom(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    fingerprint: JByteArray,
+) -> jint {
+    let env = &mut env;
+    guard(-1, || {
+        let Some(fp) = read_id32(env, &fingerprint) else {
+            return -1;
+        };
+        if engine == 0 {
+            return -1;
+        }
+        unsafe { void_ffi::void_engine_heard_from(engine as *const VoidEngine, fp.as_ptr()) }
+    })
+}
+
+/// Remove a contact; with `deleteHistory`, every message with them too.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_removeContact(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    fingerprint: JByteArray,
+    delete_history: jboolean,
+) -> jint {
+    let env = &mut env;
+    guard(VoidStatus::Internal as jint, || {
+        let Some(fp) = read_id32(env, &fingerprint) else {
+            return VoidStatus::BadArgument as jint;
+        };
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        unsafe {
+            void_ffi::void_engine_remove_contact(
+                engine as *mut VoidEngine,
+                fp.as_ptr(),
+                delete_history != JNI_FALSE,
+            ) as jint
+        }
+    })
+}
+
+/// Remove a contact and refuse every connection from them from now on.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_blockContact(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    fingerprint: JByteArray,
+    delete_history: jboolean,
+    now: jlong,
+) -> jint {
+    let env = &mut env;
+    guard(VoidStatus::Internal as jint, || {
+        let Some(fp) = read_id32(env, &fingerprint) else {
+            return VoidStatus::BadArgument as jint;
+        };
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        unsafe {
+            void_ffi::void_engine_block_contact(
+                engine as *mut VoidEngine,
+                fp.as_ptr(),
+                delete_history != JNI_FALSE,
+                now as u64,
+            ) as jint
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_unblockContact(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    fingerprint: JByteArray,
+) -> jint {
+    let env = &mut env;
+    guard(VoidStatus::Internal as jint, || {
+        let Some(fp) = read_id32(env, &fingerprint) else {
+            return VoidStatus::BadArgument as jint;
+        };
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        unsafe {
+            void_ffi::void_engine_unblock_contact(engine as *mut VoidEngine, fp.as_ptr()) as jint
+        }
+    })
+}
+
+/// Everyone the user blocked. Layout on `void_ffi::void_engine_blocked_contacts`.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_blockedContacts(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+) -> jbyteArray {
+    let env = &mut env;
+    guard(std::ptr::null_mut(), || unsafe {
+        if engine == 0 {
+            return bytes_to_jbytearray(env, empty_bytes());
+        }
+        bytes_to_jbytearray(
+            env,
+            void_ffi::void_engine_blocked_contacts(engine as *const VoidEngine),
+        )
+    })
+}
+
+/// The history setting's code (1 a day … 5 until deleted), or 0.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_retention(
+    _env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+) -> jint {
+    guard(0, || unsafe {
+        if engine == 0 {
+            return 0;
+        }
+        jint::from(void_ffi::void_engine_retention(engine as *const VoidEngine))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_setRetention(
+    _env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    code: jint,
+    now: jlong,
+) -> jint {
+    guard(VoidStatus::Internal as jint, || {
+        let Ok(code) = u8::try_from(code) else {
+            return VoidStatus::BadArgument as jint;
+        };
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        unsafe {
+            void_ffi::void_engine_set_retention(engine as *mut VoidEngine, code, now as u64) as jint
+        }
+    })
+}
+
+/// A conversation's disappearing-message timer, for both people in it.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_setDisappearingTimer(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    fingerprint: JByteArray,
+    code: jint,
+    now: jlong,
+) -> jint {
+    let env = &mut env;
+    guard(VoidStatus::Internal as jint, || {
+        let Some(fp) = read_id32(env, &fingerprint) else {
+            return VoidStatus::BadArgument as jint;
+        };
+        let Ok(code) = u8::try_from(code) else {
+            return VoidStatus::BadArgument as jint;
+        };
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        unsafe {
+            void_ffi::void_engine_set_disappearing_timer(
+                engine as *mut VoidEngine,
+                fp.as_ptr(),
+                code,
+                now as u64,
+            ) as jint
+        }
+    })
+}
+
+/// Bit 0: a PIN is set. Bit 1: a duress PIN too.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_pinState(
+    _env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+) -> jint {
+    guard(0, || unsafe {
+        if engine == 0 {
+            return 0;
+        }
+        jint::from(void_ffi::void_engine_pin_state(engine as *const VoidEngine))
+    })
+}
+
+/// Set the PIN and, unless `duress` is empty, a duress PIN. About a second of
+/// Argon2id: never on the main thread. Both copies are wiped here; the
+/// caller wipes its own.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_setPin(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    unlock: JByteArray,
+    duress: JByteArray,
+) -> jint {
+    let env = &mut env;
+    guard(VoidStatus::Internal as jint, || {
+        let mut unlock = read_bytes(env, &unlock);
+        let mut duress = read_bytes(env, &duress);
+        let status = if engine == 0 || unlock.is_empty() {
+            VoidStatus::BadArgument
+        } else {
+            let (duress_ptr, duress_len) = if duress.is_empty() {
+                (std::ptr::null(), 0)
+            } else {
+                (duress.as_ptr(), duress.len())
+            };
+            unsafe {
+                void_ffi::void_engine_set_pin(
+                    engine as *mut VoidEngine,
+                    unlock.as_ptr(),
+                    unlock.len(),
+                    duress_ptr,
+                    duress_len,
+                )
+            }
+        };
+        wipe(&mut unlock);
+        wipe(&mut duress);
+        status as jint
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_clearPin(
+    _env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+) -> jint {
+    guard(VoidStatus::Internal as jint, || unsafe {
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        void_ffi::void_engine_clear_pin(engine as *mut VoidEngine) as jint
+    })
+}
+
+/// Classify a PIN typed at the lock screen: the `VoidPinOutcome` ordinal —
+/// 0 unlock, 1 duress, 2 wrong, 3 error. About a second whatever it is.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_checkPin(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    pin: JByteArray,
+) -> jint {
+    let env = &mut env;
+    guard(VoidPinOutcome::Error as jint, || {
+        let mut pin = read_bytes(env, &pin);
+        let outcome = if engine == 0 {
+            VoidPinOutcome::Error
+        } else {
+            unsafe {
+                void_ffi::void_engine_check_pin(
+                    engine as *const VoidEngine,
+                    pin.as_ptr(),
+                    pin.len(),
+                )
+            }
+        };
+        wipe(&mut pin);
+        outcome as jint
+    })
+}
+
+/// A recovery file sealed under `passphrase`, or an empty array;
+/// `outStatus[0]` gets the `VoidStatus`. A second or two of Argon2id.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_engineExport(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    passphrase: JByteArray,
+    include_messages: jboolean,
+    out_status: JIntArray,
+) -> jbyteArray {
+    let env = &mut env;
+    guard(std::ptr::null_mut(), || {
+        let mut pass = read_bytes(env, &passphrase);
+        let mut out = empty_bytes();
+        let status = if engine == 0 || pass.is_empty() {
+            VoidStatus::BadArgument
+        } else {
+            unsafe {
+                void_ffi::void_engine_export(
+                    engine as *const VoidEngine,
+                    pass.as_ptr(),
+                    pass.len(),
+                    include_messages != JNI_FALSE,
+                    &mut out,
+                )
+            }
+        };
+        wipe(&mut pass);
+        let _ = env.set_int_array_region(&out_status, 0, &[status as jint]);
+        unsafe { bytes_to_jbytearray(env, out) }
+    })
+}
+
+/// Replace this phone's fresh, unused Void with one restored from a recovery
+/// file. Returns the new engine's handle, or 0; `outStatus[0]` gets the
+/// `VoidStatus` — `FAILED` if this Void was used, `BAD_PASSPHRASE` for a
+/// wrong passphrase or a damaged file. Arguments as for `engineOpen`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_app_void_VoidCore_engineImport(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    kek: JByteArray,
+    backing: jint,
+    archive: JByteArray,
+    passphrase: JByteArray,
+    now_ms: jlong,
+    out_status: JIntArray,
+) -> jlong {
+    let env = &mut env;
+    guard(0, || {
+        let dir = read_string(env, &data_dir);
+        let mut key = read_bytes(env, &kek);
+        let archive = read_bytes(env, &archive);
+        let mut pass = read_bytes(env, &passphrase);
+        let backing = match backing {
+            0 => VoidVaultBacking::SecureEnclave,
+            1 => VoidVaultBacking::StrongBox,
+            2 => VoidVaultBacking::Tee,
+            _ => VoidVaultBacking::Software,
+        };
+        let mut out: *mut VoidEngine = std::ptr::null_mut();
+        let status = match std::ffi::CString::new(dir) {
+            Ok(dir_c) if key.len() == 32 && !pass.is_empty() => unsafe {
+                void_ffi::void_engine_import(
+                    dir_c.as_ptr(),
+                    key.as_ptr(),
+                    backing,
+                    archive.as_ptr(),
+                    archive.len(),
+                    pass.as_ptr(),
+                    pass.len(),
+                    now_ms as u64,
+                    &mut out,
+                )
+            },
+            _ => VoidStatus::BadArgument,
+        };
+        wipe(&mut key);
+        wipe(&mut pass);
+        let _ = env.set_int_array_region(&out_status, 0, &[status as jint]);
+        if status == VoidStatus::Ok {
+            out as jlong
+        } else {
+            0
+        }
+    })
+}
+
+/// This engine's own fingerprint, 32 bytes, or an empty array.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_ownFingerprint(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+) -> jbyteArray {
+    let env = &mut env;
+    guard(std::ptr::null_mut(), || {
+        let mut fp = [0u8; 32];
+        let ok = engine != 0
+            && unsafe {
+                void_ffi::void_engine_own_fingerprint(engine as *const VoidEngine, fp.as_mut_ptr())
+                    == VoidStatus::Ok
+            };
+        let bytes: &[u8] = if ok { &fp } else { &[] };
+        env.byte_array_from_slice(bytes)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+/// Make an uploaded attachment this user's profile picture, or — with a 0
+/// handle — remove it, and tell every contact.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_setProfilePicture(
+    _env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    handle: jlong,
+    now: jlong,
+) -> jint {
+    guard(VoidStatus::Internal as jint, || unsafe {
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        void_ffi::void_engine_set_profile_picture(
+            engine as *mut VoidEngine,
+            handle as *const void_ffi::VoidAttachment,
+            now as u64,
+        ) as jint
+    })
+}
+
+/// Send this user's picture to one contact just made.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_sendProfilePicture(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    fingerprint: JByteArray,
+    now: jlong,
+) -> jint {
+    let env = &mut env;
+    guard(VoidStatus::Internal as jint, || {
+        let Some(fp) = read_id32(env, &fingerprint) else {
+            return VoidStatus::BadArgument as jint;
+        };
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        unsafe {
+            void_ffi::void_engine_send_profile_picture(
+                engine as *mut VoidEngine,
+                fp.as_ptr(),
+                now as u64,
+            ) as jint
+        }
+    })
+}
+
+/// Every profile picture this device knows: 49-byte entries. Layout on
+/// `void_ffi::void_engine_profile_pictures`.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_profilePictures(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+) -> jbyteArray {
+    let env = &mut env;
+    guard(std::ptr::null_mut(), || unsafe {
+        if engine == 0 {
+            return bytes_to_jbytearray(env, empty_bytes());
+        }
+        bytes_to_jbytearray(
+            env,
+            void_ffi::void_engine_profile_pictures(engine as *const VoidEngine),
+        )
+    })
+}
+
+/// Contacts whose picture changed since last asked: 32 bytes each.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_takeProfileChanges(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+) -> jbyteArray {
+    let env = &mut env;
+    guard(std::ptr::null_mut(), || unsafe {
+        if engine == 0 {
+            return bytes_to_jbytearray(env, empty_bytes());
+        }
+        bytes_to_jbytearray(
+            env,
+            void_ffi::void_engine_take_profile_changes(engine as *mut VoidEngine),
+        )
+    })
+}
+
+/// Remove sealed copies no message points at any more.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_sweepAttachments(
+    _env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+) -> jint {
+    guard(VoidStatus::Internal as jint, || unsafe {
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        void_ffi::void_engine_sweep_attachments(engine as *const VoidEngine) as jint
+    })
+}
+
+/// Whether the other end can take a switch to video mid-call (D-041).
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_callMediaPeerCanSwitch(
+    _env: JNIEnv,
+    _class: JClass,
+    media: jlong,
+) -> jboolean {
+    guard(JNI_FALSE, || unsafe {
+        if media != 0
+            && void_ffi::void_call_media_peer_can_switch(media as *const void_ffi::VoidCallMedia)
+        {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+/// Start sending video on a voice call. Returns the `VoidStatus`: OK once
+/// under way, FAILED if the other end cannot take it.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_callVideoStartSending(
+    _env: JNIEnv,
+    _class: JClass,
+    media: jlong,
+) -> jint {
+    guard(VoidStatus::Internal as jint, || unsafe {
+        if media == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        void_ffi::void_call_video_start_sending(media as *const void_ffi::VoidCallMedia) as jint
+    })
+}
+
+/// Whether this end sends video-call-size frames.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_callMediaSendsVideo(
+    _env: JNIEnv,
+    _class: JClass,
+    media: jlong,
+) -> jboolean {
+    guard(JNI_FALSE, || unsafe {
+        if media != 0
+            && void_ffi::void_call_media_sends_video(media as *const void_ffi::VoidCallMedia)
+        {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+/// Whether the other end sends video-call-size frames.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_callMediaReceivesVideo(
+    _env: JNIEnv,
+    _class: JClass,
+    media: jlong,
+) -> jboolean {
+    guard(JNI_FALSE, || unsafe {
+        if media != 0
+            && void_ffi::void_call_media_receives_video(media as *const void_ffi::VoidCallMedia)
+        {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}

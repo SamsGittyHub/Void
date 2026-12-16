@@ -37,3 +37,9 @@ tools/app-bindings/kotlin/build/
 
 # The two-phone end-to-end test's logs and screenshots (scripts/run_ios_e2e.sh).
 .e2e/
+
+# Android release signing (D-050): the key lives outside the repository, with
+# its password beside it. These are a backstop against either being copied in.
+*.jks
+*.keystore
+void-release.password

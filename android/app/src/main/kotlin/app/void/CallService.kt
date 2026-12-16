@@ -1,5 +1,6 @@
 package app.void
 
+import app.voidmessenger.R
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -38,7 +39,7 @@ class CallService : Service() {
         )
         val notification = Notification.Builder(this, CHANNEL)
             .setContentTitle("Call in progress")
-            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setSmallIcon(R.drawable.ic_stat_void)
             .setContentIntent(open)
             .setOngoing(true)
             // FR-STOR-06's spirit: nothing about the call on a locked screen.

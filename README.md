@@ -18,12 +18,12 @@ protocol and infrastructure**, not a shippable product — see
 | `void-relay` — mailbox relay | Working: queues, TTL, rate limiting, stateless retrieval auth, content-free push, a state file that survives restarts. Deployed on Railway behind its own onion service — D-049 |
 | `void-client` — engine | Working: transport abstraction, constant-rate scheduler with cover deposits, a circuit per mailbox and a mailbox per day (D-048), sessions, contacts, blocking, timers, PIN, recovery file (D-047), restart-survival persistence, duress destruction wired end to end |
 | `void-tor` — Tor bootstrap | Working: bootstraps Arti, opens circuits, hands `TorTransport` a live stream. Also publishes and dials the ephemeral onion services calls use. Proven against the real Tor network — see below |
-| Calls | Protocol, engine, FFI, JNI, and both platform layers built. Run between two Android emulators over the live Tor network: rings in about 8 s, connects in about 6 s, ends from either side. **Never run on iOS or on a physical device, and nobody has heard a voice through it** — D-024, D-028, D-029 |
+| Calls | Protocol, engine, FFI, JNI, and both platform layers built. Run over the live Tor network between two Android emulators, two iOS Simulators, and an iOS Simulator and an Android emulator both ways, video included. **Never run on a physical device, and nobody has heard a voice through it** — D-024, D-028, D-029, D-050 |
 | `void-cli` — reference client | Working. Plain TCP, loudly insecure, development only |
 | `void-ffi` — C ABI | Working: opening the persistent engine, short invitations (create, open, confirm, contact events), send, tick, history, contacts, Tor bootstrap/attach, calls, and duress |
-| `ios/` | Builds with Xcode and passes its unit and UI tests on the Simulator. Ran on two Simulators over the live Tor network: launch, Tor, an invitation made and read back off the screen, adding a contact, messages both ways, a restart. **Never run on a physical device, so the Secure Enclave key, the QR camera and calls are untested on iOS** — D-019, D-029, D-031 |
-| `void-jni` — JNI ABI | Cross-compiled for Android (arm64-v8a, x86_64) and run inside the app on emulators; run in a desktop JVM against the real core in CI — D-023, D-029 |
-| `android/` | Runs end to end on two emulators over the live Tor network: onboarding, a Keystore-held key, adding a contact, messages, calls, restarts. **Never run on a physical device; the QR camera is untested** (emulators have none) — D-020, D-029 |
+| `ios/` | Builds with Xcode and passes its unit and UI tests on the Simulator. Ran on two Simulators over the live Tor network: launch, Tor, an invitation made and read back off the screen, adding a contact, messages both ways, a restart. **Never run on a physical device, so the Secure Enclave key, the QR camera and calls are untested on iOS hardware** — D-019, D-029, D-031 |
+| `void-jni` — JNI ABI | Covers every `void-ffi` call but the C one that frees buffers, which JNI has no use for. Cross-compiled for Android (arm64-v8a, x86_64) and run inside the app on emulators; run in a desktop JVM against the real core in CI — D-023, D-029, D-050 |
+| `android/` | Level with iOS: groups, photos, voice messages, files, profile photos, timers, blocking, the PIN and duress PIN, the recovery file, video calls. Ran end to end against the iOS app over the live Tor network, the signed release build included; released as an APK, tagged `android-*` on GitHub. **Never run on a physical device; the scanner has not read a real code** — D-020, D-029, D-050 |
 
 ### Known gaps — read these before believing the table above
 
@@ -34,11 +34,12 @@ Two things are **not** done:
    mentioned next — those catch disagreement between two implementations,
    not a flaw both share, and they are not an ACVP run.
 2. **Neither app has run on a phone.** See D-029 and D-031. Both ran end to
-   end on two emulators or Simulators over the live Tor network, Android with
-   calls and iOS without. On the Simulator iOS keeps its key in the Keychain,
-   not the Secure Enclave, so that path has not run either. Emulators have no
-   camera and a silent microphone, so scanning a QR code and what a call
-   sounds like are both unverified.
+   end on two emulators or Simulators over the live Tor network, and against
+   each other (D-050), calls included. On the Simulator iOS keeps its key in
+   the Keychain, not the Secure Enclave, so that path has not run either.
+   Emulators' cameras show a test scene and their microphones send a tone or
+   silence, so scanning a real QR code and what a call sounds like are both
+   unverified.
 
 **Closed since the table above was last wrong:**
 

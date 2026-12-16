@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -13,6 +14,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.os.Build
 import androidx.core.content.ContextCompat
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
@@ -77,6 +79,17 @@ class CallAudio(
     @Volatile var muted: Boolean = false
 
     /**
+     * Whether the call plays through the loudspeaker rather than the earpiece
+     * (or a headset, if one is connected). A video call starts on it — the
+     * phone is held at arm's length — and a voice call at the ear.
+     */
+    var isSpeaker: Boolean = false
+        set(value) {
+            field = value
+            if (running) route(value)
+        }
+
+    /**
      * Called on the receiving thread after every receive, whatever it
      * produced — where a video call takes the frames that arrived with it, on
      * the thread that already holds them. Set before [start].
@@ -125,7 +138,7 @@ class CallAudio(
      * Start capture, playback, and the network threads. `RECORD_AUDIO` must
      * already be granted — asking mid-call is the wrong moment.
      */
-    fun start() {
+    fun start(speaker: Boolean = false) {
         if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -133,6 +146,8 @@ class CallAudio(
         }
         previousAudioMode = audioManager.mode
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        isSpeaker = speaker
+        route(speaker)
 
         val minRecord = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val recorder = AudioRecord(
@@ -193,8 +208,28 @@ class CallAudio(
             runCatching { decoder?.stop() }
             runCatching { encoder?.release() }
             runCatching { decoder?.release() }
+            runCatching { route(false) }
             runCatching { audioManager.mode = previousAudioMode }
             media.free()
+        }
+    }
+
+    /**
+     * Send the call's audio to the loudspeaker, or back to the earpiece — or a
+     * headset, which communication mode prefers whenever one is connected.
+     */
+    private fun route(speaker: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (speaker) {
+                audioManager.availableCommunicationDevices
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    ?.let { audioManager.setCommunicationDevice(it) }
+            } else {
+                audioManager.clearCommunicationDevice()
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = speaker
         }
     }
 

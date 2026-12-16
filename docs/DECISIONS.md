@@ -2253,3 +2253,91 @@ everyone trusts with the metadata D-048 narrows; Railway, as host, can read
 the container's memory and its volume — sealed records, never content — as the
 Mac mini's owner could. A second relay, run by someone else, is still the
 remedy, and still open.
+
+---
+
+## D-050 — Android catches up with iOS, and ships as a signed APK
+
+**Decided** by the owner on 16 December: Android is back in scope. It had been
+set aside on 24 November, so nothing after ab15709 had reached its screens.
+Bring it level with iOS first, then publish a release-signed APK as a GitHub
+Release tagged `android-0.1.0` — never `v*`, because a `v*` tag starts CI's
+transparency-log job, which writes the release into a permanent public log.
+
+**What reached Android.**
+
+- `void-jni` gained the 32 functions it lacked — groups, the PIN and duress
+  PIN, the recovery file both ways, profile pictures, removing and blocking,
+  the history setting and timers, turning the camera on mid-call. Every
+  `void-ffi` call but `void_free_bytes` now has a JNI counterpart, and
+  `JniCheck.kt` runs the new ones against the real core (D-029).
+- The app has what iOS has: groups (D-035); profile photos (D-042); voice
+  messages, the camera and notifications made on the phone (D-043); files
+  whose transfers resume (D-044); removing, blocking and the Blocked list, the
+  history setting, disappearing messages, a PIN, a duress PIN, locking again,
+  and the recovery file, made and restored (D-047); a call that turns video on
+  and can be left on screen (D-041); and the same onboarding — what Void
+  protects and what it doesn't, then what losing the phone means.
+- Where iOS uses Face ID or the passcode, Android uses BiometricPrompt with
+  the screen lock allowed, so a phone without biometrics still works. It is a
+  gate in the app: the Keystore key is still not bound to user presence, the
+  difference D-026 records. `FLAG_SECURE` keeps Void out of the app switcher
+  and screenshots (FR-STOR-06). A trip to a picker, a permission dialog or the
+  phone's own lock is not leaving Void, so it does not start the relock clock.
+- Notifications are local, as on iOS: no Firebase, no Google push, no token
+  anyone holds — so they arrive only while Void is running, and the settings
+  say so.
+
+**Found by running it, and fixed.**
+
+- After a video call the preview's surface was torn down, and the call, its
+  camera still marked on, opened the camera again — on a call that had ended,
+  with no thread left to close it until garbage collection, about twenty
+  seconds later. The privacy indicator stayed lit. A stopped call now never
+  starts the camera.
+- The lock screen's PIN field filled the screen and hid Unlock; a wrong PIN
+  dropped the keyboard; coming back to a lock made in the background brought
+  no keyboard; and a hardware Enter that unlocked also pressed "Add a contact"
+  behind it.
+- The onboarding's "I understand" switch turns from its sentence too, as a
+  settings row does.
+- In iOS UI tests only: a Simulator running with headless audio crashed on
+  the first call frame that was not silence — the Android emulator's
+  microphone sends a tone — because its player was never attached. DEBUG
+  builds only; it now counts the frame and plays nothing.
+
+**Verified** on 16 December between an iOS Simulator and an Android emulator,
+over the live Tor network and the Railway relay (D-049), the last two runs on
+the release APK itself — R8 and the release key — rather than a debug build:
+
+- An invitation made on Android and opened on iOS arrived in 10 s; Android
+  confirmed within 20 s of Connect; messages both ways.
+- iOS's whole end-to-end script against Android: a timer set on Android
+  reached iOS; a photo and a voice message from iOS arrived, showed and
+  played; Android's profile photo showed on iOS; a group made on Android
+  reached iOS, and its reply came back; Android called, turned its camera on
+  mid-call, and iOS showed the video; iOS called back with video, Android rang
+  within 16 s, and video went both ways.
+- After each video call the camera was released at once.
+- On the emulator alone: onboarding, saving a recovery file, a PIN with
+  locking immediately, a wrong PIN refused.
+
+**Not verified:** a physical Android phone; anyone hearing a voice — the
+emulator's microphone is a tone and the iOS side sent silence; Android's
+scanner reading a real code (codes were decoded off screenshots); restoring
+a recovery file on Android.
+
+**The release key.** RSA 4096, alias `void`, PKCS12, valid until 2076, made
+on the owner's Mac and kept in `~/.void-release/` with its password in a file
+beside it — never in this repository, which ignores keystores as a backstop.
+`android/app/build.gradle.kts` signs a release build only where both files
+exist, so CI's and anyone else's release builds come out unsigned. Signed with
+APK Signature Scheme v2 and v3; no v1, which nothing from Android 11 (minSdk
+30) reads. The certificate's SHA-256 is
+
+    b3:d1:d4:1d:9e:1e:be:cb:ea:61:a1:52:50:f3:71:1f:b0:0e:96:32:af:ae:ee:9b:f3:7b:95:c7:90:9e:4a:e3
+
+and an APK that does not show it under `apksigner verify --print-certs` is not
+Void's. Losing the key means no installed copy can ever be updated — Android
+refuses an update signed by another key, and there is no Play App Signing
+behind it to recover from. It needs a backup somewhere other than that Mac.

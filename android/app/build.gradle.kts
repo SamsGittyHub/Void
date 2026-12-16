@@ -4,6 +4,18 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// The key Void's Android releases are signed with (D-050). It lives outside
+// the repository — by default in ~/.void-release/, with its password in
+// void-release.password beside it — and never in it. Where it isn't present,
+// as in CI or anyone else's checkout, a release build comes out unsigned.
+// Losing this key means a later release can't update an installed Void.
+val releaseKeystore = file(
+    providers.gradleProperty("void.release.keystore").orNull
+        ?: System.getenv("VOID_RELEASE_KEYSTORE")
+        ?: "${System.getProperty("user.home")}/.void-release/void-release.jks",
+)
+val releasePasswordFile = File(releaseKeystore.parentFile, "void-release.password")
+
 android {
     // Not "app.void": AGP's `namespace` names the package it generates R.java
     // and BuildConfig.java into, and those are compiled as plain Java, where
@@ -32,10 +44,27 @@ android {
         }
     }
 
+    signingConfigs {
+        if (releaseKeystore.isFile && releasePasswordFile.isFile) {
+            create("release") {
+                val password = releasePasswordFile.readText().trim()
+                storeFile = releaseKeystore
+                storePassword = password
+                keyAlias = "void"
+                keyPassword = password
+                // v2 and v3 only: minSdk 30 never reads a v1 (JAR) signature.
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
@@ -79,6 +108,9 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
+    // The icons the screens share with iOS's SF Symbols — microphone, camera,
+    // speaker and the like. Only the ones used survive R8 in a release build.
+    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

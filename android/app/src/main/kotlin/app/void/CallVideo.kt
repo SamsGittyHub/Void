@@ -19,6 +19,9 @@ import android.util.Range
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -79,6 +82,10 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
     @Volatile var isFrontCamera = true
         private set
 
+    /** The other end's picture as decoded, before turning — for filling the screen without stretching it. */
+    var remoteSize by mutableStateOf<Size?>(null)
+        private set
+
     private val running = AtomicBoolean(true)
     private val main = Handler(context.mainLooper)
     private val cameraThread = HandlerThread("void-video-camera").apply { start() }
@@ -92,6 +99,7 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
     private var encoderThread: Thread? = null
     private var parameterSets: ByteArray? = null
     private var sensorTurns = 0
+    private var previewTexture: SurfaceTexture? = null
     private var previewSurface: Surface? = null
     private val started = System.nanoTime()
 
@@ -106,13 +114,25 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
 
     /** Start the decoder, and — if allowed — the camera and encoder. */
     fun start(cameraAllowed: Boolean) {
-        decoderThread = Thread({ decodeLoop() }, "void-video-decode").apply { start() }
+        startDecoding()
         setCamera(cameraAllowed)
+    }
+
+    /**
+     * Start showing the other end's picture, without the camera: a voice call
+     * whose other end turned theirs on (D-041). Safe twice.
+     */
+    fun startDecoding() {
+        if (decoderThread != null) return
+        decoderThread = Thread({ decodeLoop() }, "void-video-decode").apply { start() }
     }
 
     /** Stop everything: camera, encoder, decoder. Safe twice. */
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        // Off before anything else: the preview's surface is torn down after
+        // this, and a camera still "on" would be reopened for it.
+        isCameraOn = false
         stopCamera()
         decoderThread?.interrupt()
         decoderThread?.join(1_000)
@@ -142,7 +162,8 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
 
     /** Where to draw the local preview, once its view exists. */
     fun setPreviewSurface(texture: SurfaceTexture?) {
-        previewSurface = texture?.let { Surface(it) }
+        if (texture === previewTexture) return
+        previewTexture = texture
         if (isCameraOn) {
             stopCamera()
             startCamera()
@@ -152,12 +173,13 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
     /** Where to draw the other end's picture, once its view exists. */
     fun setRemoteSurface(texture: SurfaceTexture?) {
         synchronized(lock) {
-            remoteSurface = texture?.let { Surface(it) }
             // A decoder bound to a surface that went away is useless; start
             // again from the next keyframe on the new one.
             runCatching { decoder?.stop() }
             runCatching { decoder?.release() }
             decoder = null
+            runCatching { remoteSurface?.release() }
+            remoteSurface = texture?.let { Surface(it) }
         }
     }
 
@@ -165,6 +187,9 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
 
     @SuppressLint("MissingPermission") // Checked by the caller when the call was chosen.
     private fun startCamera() {
+        // Never after the call: a stopped call has no thread to hear the
+        // camera open, so nothing would ever close it.
+        if (!running.get()) return
         val manager = context.getSystemService(CameraManager::class.java) ?: return
         val facing = if (isFrontCamera) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
         val id = manager.cameraIdList.firstOrNull {
@@ -173,6 +198,14 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
         val characteristics = manager.getCameraCharacteristics(id)
         sensorTurns = ((characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0) / 90) and 3
         val size = pickSize(characteristics)
+        // The preview's buffer must be a size the camera offers, or the whole
+        // session — the encoder's output with it — fails to configure.
+        runCatching { previewSurface?.release() }
+        previewSurface = previewTexture?.let { texture ->
+            val preview = pickPreviewSize(characteristics, size)
+            texture.setDefaultBufferSize(preview.width, preview.height)
+            Surface(texture)
+        }
         val encoder = runCatching { makeEncoder(size) }.getOrNull() ?: return
         synchronized(lock) {
             this.encoder = encoder
@@ -185,28 +218,40 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
             manager.openCamera(id, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
                     camera = device
-                    val targets = listOfNotNull(encoderSurface, previewSurface)
-                    @Suppress("DEPRECATION")
-                    device.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(configured: CameraCaptureSession) {
-                            session = configured
-                            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                                targets.forEach { addTarget(it) }
-                                fpsRange(characteristics)?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-                            }
-                            runCatching { configured.setRepeatingRequest(request.build(), null, cameraHandler) }
-                        }
-
-                        override fun onConfigureFailed(failed: CameraCaptureSession) {
-                            stopCamera()
-                        }
-                    }, cameraHandler)
+                    capture(device, characteristics, listOfNotNull(encoderSurface, previewSurface))
                 }
 
                 override fun onDisconnected(device: CameraDevice) = device.close()
                 override fun onError(device: CameraDevice, error: Int) = device.close()
             }, cameraHandler)
         }
+    }
+
+    /** Start the camera's frames flowing to [targets] — without the preview if the two won't go together. */
+    @Suppress("DEPRECATION")
+    private fun capture(device: CameraDevice, characteristics: CameraCharacteristics, targets: List<Surface>) {
+        runCatching {
+            device.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(configured: CameraCaptureSession) {
+                    session = configured
+                    val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        targets.forEach { addTarget(it) }
+                        fpsRange(characteristics)?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                    }
+                    runCatching { configured.setRepeatingRequest(request.build(), null, cameraHandler) }
+                }
+
+                override fun onConfigureFailed(failed: CameraCaptureSession) {
+                    // What is sent matters more than the user's own preview.
+                    val encoderOnly = listOfNotNull(encoderSurface)
+                    if (targets.size > 1 && encoderOnly.isNotEmpty()) {
+                        capture(device, characteristics, encoderOnly)
+                    } else {
+                        stopCamera()
+                    }
+                }
+            }, cameraHandler)
+        }.onFailure { stopCamera() }
     }
 
     private fun stopCamera() {
@@ -236,6 +281,16 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
         return sizes.filter { it.width * 3 == it.height * 4 && it.width >= 320 }.minByOrNull { it.width }
             ?: sizes.minByOrNull { it.width * it.height }
             ?: Size(640, 480)
+    }
+
+    /** A size for the preview with the encoder's shape, from those the camera can draw into a texture. */
+    private fun pickPreviewSize(characteristics: CameraCharacteristics, encoded: Size): Size {
+        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val sizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+        return sizes.filter { it.width * encoded.height == it.height * encoded.width && it.width >= encoded.width }
+            .minByOrNull { it.width }
+            ?: sizes.filter { it.width * 3 == it.height * 4 }.minByOrNull { it.width }
+            ?: encoded
     }
 
     private fun fpsRange(characteristics: CameraCharacteristics): Range<Int>? {
@@ -389,11 +444,32 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
     private fun drain(codec: MediaCodec, info: MediaCodec.BufferInfo) {
         while (true) {
             val index = runCatching { codec.dequeueOutputBuffer(info, 0) }.getOrDefault(-1)
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                runCatching { decodedSize(codec.outputFormat) }.getOrNull()?.let { size ->
+                    main.post { if (remoteSize != size) remoteSize = size }
+                }
+                continue
+            }
             if (index < 0) return
             runCatching { codec.releaseOutputBuffer(index, true) }
             stats.shown++
             if (!remote.started) updateRemote(remote.copy(started = true))
         }
+    }
+
+    /** The picture's size, inside any cropping the decoder reports. */
+    private fun decodedSize(format: MediaFormat): Size {
+        val width = if (format.containsKey("crop-left") && format.containsKey("crop-right")) {
+            format.getInteger("crop-right") - format.getInteger("crop-left") + 1
+        } else {
+            format.getInteger(MediaFormat.KEY_WIDTH)
+        }
+        val height = if (format.containsKey("crop-top") && format.containsKey("crop-bottom")) {
+            format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1
+        } else {
+            format.getInteger(MediaFormat.KEY_HEIGHT)
+        }
+        return Size(width, height)
     }
 
     private fun updateRemote(state: RemoteVideoState) {
@@ -429,19 +505,34 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
             return units
         }
 
-        /** Turn a texture view's content upright: [turns] quarter turns clockwise, filling the view. */
-        fun uprightMatrix(view: TextureView, turns: Int): Matrix {
+        /**
+         * Turn a texture view's content upright — [turns] quarter turns
+         * clockwise — and fill the view with it without stretching, cropping
+         * what overflows, as iOS's aspect fill does. Without [content]'s size
+         * the picture is stretched to fit.
+         */
+        fun uprightMatrix(view: TextureView, turns: Int, content: Size? = null): Matrix {
             val width = view.width.toFloat()
             val height = view.height.toFloat()
             val matrix = Matrix()
             if (width == 0f || height == 0f) return matrix
             val cx = width / 2
             val cy = height / 2
-            matrix.postRotate(90f * turns, cx, cy)
-            if (turns % 2 == 1) {
+            val sideways = turns % 2 == 1
+            if (content == null || content.width <= 0 || content.height <= 0) {
+                matrix.postRotate(90f * turns, cx, cy)
                 // Sideways content: swap the axes so it still fills the view.
-                matrix.postScale(height / width, width / height, cx, cy)
+                if (sideways) matrix.postScale(height / width, width / height, cx, cy)
+                return matrix
             }
+            // The view first stretches the content over itself; undo that,
+            // giving it its own shape at the scale that covers the view once
+            // turned, then turn it.
+            val shownWidth = if (sideways) content.height.toFloat() else content.width.toFloat()
+            val shownHeight = if (sideways) content.width.toFloat() else content.height.toFloat()
+            val scale = maxOf(width / shownWidth, height / shownHeight)
+            matrix.postScale(content.width * scale / width, content.height * scale / height, cx, cy)
+            matrix.postRotate(90f * turns, cx, cy)
             return matrix
         }
     }
