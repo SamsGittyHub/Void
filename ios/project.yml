@@ -24,10 +24,11 @@ settings:
     "CODE_SIGNING_REQUIRED[sdk=iphonesimulator*]": YES
     "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
     DEVELOPMENT_TEAM: 377HB985YB
-    # The development relay — scripts/run_dev_relay.sh runs it on a developer
-    # machine and prints this address. Read at run time from Info.plist
-    # (RelayConfig.swift). Not a production endpoint: there is none yet.
-    VOID_RELAY_ONION: viptz6o5rgzml3ky6v5oddli4kchyrhkqfgqrh44b3ijikzggh4pbmid.onion
+    # The relay on Railway (D-049): its onion address, which is its public key.
+    # Read at run time from Info.plist (RelayConfig.swift). The development
+    # relay (scripts/run_dev_relay.sh) prints its own; an end-to-end run points
+    # a debug build at any relay with -uiTestsRelay.
+    VOID_RELAY_ONION: cs32buogi5cfmvfakpq3d5kyfrzf7kqguauzictsvtcjqfgqjrpwozyd.onion
 
 targets:
   Void:
