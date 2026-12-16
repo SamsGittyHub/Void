@@ -536,8 +536,8 @@ class VoiceRecorder(private val context: Context) {
                 val end = if (stoppedAt != 0L) stoppedAt else System.currentTimeMillis()
                 elapsed = (end - startedAt) / 1000.0
                 level = if (stoppedAt != 0L) 0f else {
-                    val amplitude = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
-                    sqrt((amplitude / 32_767f).coerceIn(0f, 1f))
+                    val peak = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
+                    sqrt((peak / 32_767f).coerceIn(0f, 1f))
                 }
                 delay(100)
             }

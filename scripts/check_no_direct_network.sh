@@ -59,9 +59,12 @@ else
 fi
 
 echo "Checking for telemetry and crash-reporting SDKs…"
+# `maxAmplitude` is Android's MediaRecorder level reading — the voice-message
+# meter — not the Amplitude SDK, which arrives as `com.amplitude` or
+# `import Amplitude…` and is still caught.
 if grep -rIniE 'sentry|crashlytics|bugsnag|firebase-analytics|mixpanel|amplitude|datadog' \
     --include='*.rs' --include='*.swift' --include='*.kt' --include='*.toml' --include='*.gradle' \
-    crates/ ios/ android/ 2>/dev/null | grep -viE '(check_no_direct|must not|banned|FR-TRANS-03)'; then
+    crates/ ios/ android/ 2>/dev/null | grep -viE '(check_no_direct|must not|banned|FR-TRANS-03|\.maxAmplitude)'; then
   echo "FAIL: a telemetry SDK appears above. FR-DIST-04 claims 'Data Not Collected'."
   FAIL=1
 else
