@@ -12,7 +12,7 @@ RUN cargo build --release --locked -p void-cli --bin void-relayd
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tor ca-certificates \
+    && apt-get install -y --no-install-recommends tor ca-certificates curl openssl \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/void-relayd /usr/local/bin/void-relayd
 COPY deploy/relay/entrypoint.sh /usr/local/bin/void-relay-entrypoint

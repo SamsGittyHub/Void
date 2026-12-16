@@ -228,6 +228,9 @@ pub enum DeliveryState {
     Failed,
     /// Not applicable — an incoming message.
     Received,
+    /// Outgoing: the recipient has seen it (D-051). Incoming: this user has
+    /// seen it, and a read receipt went if they allow them.
+    Read,
 }
 
 impl DeliveryState {
@@ -238,6 +241,7 @@ impl DeliveryState {
             DeliveryState::Collected => 3,
             DeliveryState::Failed => 4,
             DeliveryState::Received => 5,
+            DeliveryState::Read => 6,
         }
     }
     fn from_byte(b: u8) -> DeliveryState {
@@ -246,6 +250,7 @@ impl DeliveryState {
             3 => DeliveryState::Collected,
             4 => DeliveryState::Failed,
             5 => DeliveryState::Received,
+            6 => DeliveryState::Read,
             _ => DeliveryState::Queued,
         }
     }
@@ -259,6 +264,7 @@ impl DeliveryState {
             DeliveryState::Collected => "Delivered",
             DeliveryState::Failed => "Could not send",
             DeliveryState::Received => "",
+            DeliveryState::Read => "Read",
         }
     }
 }
@@ -288,6 +294,10 @@ pub struct StoredMessage {
     /// A line about the conversation itself — "Ada added Cal" — rather than
     /// something anyone said.
     pub notice: bool,
+    /// The message's receipt reference (D-051): a hash of the ratchet
+    /// message that carried it, which both ends can compute. None for
+    /// messages from before receipts, group messages and notices.
+    pub peer_ref: Option<[u8; 16]>,
 }
 
 /// Who wrote a group message, and which post it is.
@@ -302,6 +312,7 @@ pub struct GroupPost {
 const TRAILER_ATTACHMENT: u8 = 1;
 const TRAILER_GROUP_POST: u8 = 2;
 const TRAILER_NOTICE: u8 = 3;
+const TRAILER_REF: u8 = 4;
 
 impl Drop for StoredMessage {
     fn drop(&mut self) {
@@ -352,6 +363,9 @@ impl StoredMessage {
         if self.notice {
             w.u8(TRAILER_NOTICE);
         }
+        if let Some(r) = &self.peer_ref {
+            w.u8(TRAILER_REF).raw(r);
+        }
         w.finish()
     }
 
@@ -372,6 +386,7 @@ impl StoredMessage {
         let mut attachment = None;
         let mut group_post = None;
         let mut notice = false;
+        let mut peer_ref = None;
         let mut last_tag = 0u8;
         while r.remaining() > 0 {
             // Trailers come in tag order, each at most once.
@@ -396,6 +411,9 @@ impl StoredMessage {
                     });
                 }
                 TRAILER_NOTICE => notice = true,
+                TRAILER_REF => {
+                    peer_ref = Some(r.array::<16>().map_err(|_| StoreError::Corrupt)?);
+                }
                 _ => return Err(StoreError::Corrupt),
             }
         }
@@ -409,6 +427,7 @@ impl StoredMessage {
             attachment,
             group_post,
             notice,
+            peer_ref,
         })
     }
 }
@@ -516,6 +535,10 @@ pub struct Settings {
     /// opens one so they know who it is from. Empty by default: nothing
     /// identifying leaves the device unless the user chooses to type it.
     pub invite_name: String,
+    /// Whether contacts are told when this user has read their messages
+    /// (D-051). On by default; off means none are sent and none are shown,
+    /// both ways, as in other messengers.
+    pub read_receipts: bool,
 }
 
 impl Default for Settings {
@@ -529,6 +552,7 @@ impl Default for Settings {
             protection_screen_acknowledged: false,
             device_loss_acknowledged: false,
             invite_name: String::new(),
+            read_receipts: true,
         }
     }
 }
@@ -587,7 +611,8 @@ impl Settings {
             .u8(self.destroy_after_failed_attempts)
             .u8(u8::from(self.protection_screen_acknowledged))
             .u8(u8::from(self.device_loss_acknowledged))
-            .bytes16(self.invite_name.as_bytes());
+            .bytes16(self.invite_name.as_bytes())
+            .u8(u8::from(self.read_receipts));
         w.finish()
     }
 
@@ -606,6 +631,13 @@ impl Settings {
         let invite_name = core::str::from_utf8(r.bytes16().map_err(|_| StoreError::Corrupt)?)
             .map_err(|_| StoreError::Corrupt)?
             .to_string();
+        // Added by D-051: settings written before it have none, and get the
+        // default.
+        let read_receipts = if r.remaining() > 0 {
+            r.u8().map_err(|_| StoreError::Corrupt)? != 0
+        } else {
+            true
+        };
         r.finish().map_err(|_| StoreError::Corrupt)?;
         Ok(Settings {
             retention,
@@ -616,6 +648,7 @@ impl Settings {
             protection_screen_acknowledged,
             device_loss_acknowledged,
             invite_name,
+            read_receipts,
         })
     }
 }
@@ -704,6 +737,7 @@ mod tests {
             attachment: None,
             group_post: None,
             notice: false,
+            peer_ref: None,
         };
         let enc = m.encode();
         let decoded = StoredMessage::decode(&enc).unwrap();
@@ -736,6 +770,7 @@ mod tests {
             attachment: Some(attachment.clone()),
             group_post: None,
             notice: false,
+            peer_ref: None,
         };
         let decoded = StoredMessage::decode(&with.encode()).unwrap();
         assert_eq!(decoded.attachment.as_ref(), Some(&attachment));
@@ -767,6 +802,7 @@ mod tests {
                 id: [5u8; 16],
             }),
             notice: false,
+            peer_ref: None,
         };
         assert_eq!(StoredMessage::decode(&m.encode()).unwrap(), m);
         let mut n = m.clone();

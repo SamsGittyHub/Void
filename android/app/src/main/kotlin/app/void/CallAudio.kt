@@ -57,10 +57,19 @@ import kotlin.concurrent.thread
  *
  * Teardown is [stop]: close the media so a blocked receive wakes, join all
  * three threads, release the codecs and audio devices, then free the media.
+ *
+ * ## Group calls (D-053)
+ *
+ * A call has one leg — one media connection — per person on the other end.
+ * Someone on a group call who is not hosting it has one, to the host. The
+ * host has one per person and is the hub: every 20 ms it sends each a mix of
+ * its microphone and everyone else's latest frame, encoded for that leg
+ * alone, so each hears everyone but themselves. Each leg keeps the constant
+ * cadence, so on each circuit a group call looks like a one-to-one call.
  */
 class CallAudio(
     context: Context,
-    private val media: CallMedia,
+    media: CallMedia,
 ) {
     /** 20 ms frames at 16 kHz mono — wideband speech, which is as much as a
      *  circuit this slow carries without the delay growing further. */
@@ -90,11 +99,12 @@ class CallAudio(
         }
 
     /**
-     * Called on the receiving thread after every receive, whatever it
-     * produced — where a video call takes the frames that arrived with it, on
-     * the thread that already holds them. Set before [start].
+     * Called on a leg's receiving thread after every receive, whatever it
+     * produced, with that leg's media — where a video call takes the frames
+     * that arrived with it, on the thread that already holds them. Set before
+     * [start].
      */
-    var afterReceive: (() -> Unit)? = null
+    var afterReceive: ((CallMedia) -> Unit)? = null
 
     /** What the call has carried so far, for the call screen's details. */
     class Stats {
@@ -106,33 +116,63 @@ class CallAudio(
 
     val stats = Stats()
 
-    /** Called once, from the receiving thread, on the first authenticated frame. Set before [start]. */
-    var onConnected: (() -> Unit)? = null
+    /** Called once, from the receiving thread, on the first leg's first authenticated frame. Set before [start]. */
+    var onConnected: (() -> Unit)?
+        get() = first.onConnected
+        set(value) {
+            first.onConnected = value
+        }
 
     /**
-     * Called once, from an audio thread, when the call is over from this end's
-     * point of view: `true` if the connection closed — nearly always the other
-     * end hanging up, whose relayed "ended" arrives seconds later — `false` if
-     * it stalled, open but carrying nothing authenticated for ten seconds, or
-     * the audio failed. Set before [start].
+     * Called once, from an audio thread, when the first leg is over from this
+     * end's point of view: `true` if the connection closed — nearly always the
+     * other end hanging up, whose relayed "ended" arrives seconds later —
+     * `false` if it stalled, open but carrying nothing authenticated for ten
+     * seconds, or the audio failed. Set before [start].
      */
-    var onDropped: ((connectionClosed: Boolean) -> Unit)? = null
+    var onDropped: ((connectionClosed: Boolean) -> Unit)?
+        get() = first.onDropped
+        set(value) {
+            first.onDropped = value
+        }
+
+    /** One media connection, to one person (D-053). */
+    private inner class Leg(val id: Int, val media: CallMedia) {
+        var decoder: MediaCodec? = null
+        var track: AudioTrack? = null
+        var playbackRate = 16_000
+        var playbackChannels = 1
+        /** Only while hosting: this leg's own encoder, for its own mix. */
+        @Volatile var encoder: MediaCodec? = null
+        val out = ArrayBlockingQueue<ByteArray>(MAX_QUEUED_PACKETS)
+        /** Decoded frames at 16 kHz, waiting to be mixed into what the others hear. */
+        val mix = ArrayBlockingQueue<ShortArray>(MAX_MIX_FRAMES)
+        @Volatile var open = true
+        @Volatile var level = 0f
+        val connected = AtomicBoolean(false)
+        var onConnected: (() -> Unit)? = null
+        var onDropped: ((Boolean) -> Unit)? = null
+        var thread: Thread? = null
+    }
+
+    private val first = Leg(0, media)
+    private val legs = java.util.concurrent.CopyOnWriteArrayList(listOf(first))
+    private var nextLegId = 1
+
+    /** Raw microphone frames, for the host's mixes. */
+    private val micFrames = ArrayBlockingQueue<ShortArray>(MAX_QUEUED_PACKETS)
 
     @Volatile private var running = false
-    private val connected = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
     private val encoded = ArrayBlockingQueue<ByteArray>(MAX_QUEUED_PACKETS)
 
     private var record: AudioRecord? = null
-    private var track: AudioTrack? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var encoder: MediaCodec? = null
-    private var decoder: MediaCodec? = null
     private val threads = mutableListOf<Thread>()
 
-    /** What [track] plays: the decoder's output, once it says what that is. */
-    private var playbackRate = 16_000
-    private var playbackChannels = 1
+    /** Hosting a group call: more than one leg, each sent its own mix. */
+    private val hosting get() = legs.size > 1
 
     /**
      * Start capture, playback, and the network threads. `RECORD_AUDIO` must
@@ -165,24 +205,83 @@ class CallAudio(
             echoCanceler = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
         }
 
-        track = buildTrack(sampleRate, 1)
-
-        encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS).apply {
-            configure(encoderFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            start()
-        }
-        decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS).apply {
-            configure(decoderFormat(), null, null, 0)
-            start()
-        }
+        encoder = newEncoder()
+        openLeg(first)
 
         running = true
         recorder.startRecording()
-        track?.play()
 
-        threads += thread(name = "void-call-capture", priority = Thread.MAX_PRIORITY) { guarded { captureLoop() } }
-        threads += thread(name = "void-call-send", priority = Thread.MAX_PRIORITY) { guarded { sendLoop() } }
-        threads += thread(name = "void-call-receive", priority = Thread.MAX_PRIORITY) { guarded { receiveLoop() } }
+        threads += thread(name = "void-call-capture", priority = Thread.MAX_PRIORITY) { guarded(first) { captureLoop() } }
+        threads += thread(name = "void-call-send", priority = Thread.MAX_PRIORITY) { guarded(first) { sendLoop() } }
+        startReceiving(first)
+    }
+
+    private fun newEncoder(): MediaCodec =
+        MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS).apply {
+            configure(encoderFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            start()
+        }
+
+    private fun openLeg(leg: Leg) {
+        leg.track = buildTrack(sampleRate, 1).also { it.play() }
+        leg.decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS).apply {
+            configure(decoderFormat(), null, null, 0)
+            start()
+        }
+    }
+
+    private fun startReceiving(leg: Leg) {
+        leg.thread = thread(name = "void-call-receive-${leg.id}", priority = Thread.MAX_PRIORITY) {
+            guarded(leg) { receiveLoop(leg) }
+        }
+    }
+
+    // --- group calls (D-053) ------------------------------------------------------
+
+    /**
+     * Host: add a leg for someone just added to the call, its media already
+     * connected. Returns its id, for [removeLeg].
+     */
+    @Synchronized
+    fun addLeg(media: CallMedia, onConnected: () -> Unit, onDropped: (Boolean) -> Unit): Int {
+        val leg = Leg(nextLegId++, media)
+        leg.onConnected = onConnected
+        leg.onDropped = onDropped
+        openLeg(leg)
+        // Every leg gets its own mix from now on, the first included.
+        if (first.encoder == null) first.encoder = newEncoder()
+        leg.encoder = newEncoder()
+        legs += leg
+        if (running) startReceiving(leg)
+        return leg.id
+    }
+
+    /** Host: take a leg off the call — they hung up or dropped. Frees its media. */
+    fun removeLeg(id: Int) {
+        val leg = legs.firstOrNull { it.id == id } ?: return
+        leg.open = false
+        leg.media.close()
+        legs.remove(leg)
+        thread(name = "void-call-leg-teardown") {
+            leg.thread?.join(3_000)
+            release(leg)
+            leg.media.free()
+        }
+    }
+
+    /** The leg whose person is loudest now, if anyone is speaking: whose picture a group video call shows. */
+    val loudestLeg: CallMedia?
+        get() = legs.filter { it.open && it.level > 0.02f }.maxByOrNull { it.level }?.media
+
+    private fun release(leg: Leg) {
+        runCatching { leg.track?.stop() }
+        runCatching { leg.track?.release() }
+        runCatching { leg.decoder?.stop() }
+        runCatching { leg.decoder?.release() }
+        if (leg !== first) {
+            runCatching { leg.encoder?.stop() }
+            runCatching { leg.encoder?.release() }
+        }
     }
 
     /**
@@ -193,24 +292,24 @@ class CallAudio(
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
         running = false
-        media.close()
-        val joining = threads.toList()
+        val all = legs.toList()
+        all.forEach { it.media.close() }
+        val joining = threads.toList() + all.mapNotNull { it.thread }
         thread(name = "void-call-teardown") {
             // A blocked receive wakes within about a tenth of a second of the
             // close, capture within one frame, the sender within one frame.
             joining.forEach { it.join(3_000) }
             runCatching { record?.stop() }
-            runCatching { track?.stop() }
             runCatching { echoCanceler?.release() }
             runCatching { record?.release() }
-            runCatching { track?.release() }
             runCatching { encoder?.stop() }
-            runCatching { decoder?.stop() }
             runCatching { encoder?.release() }
-            runCatching { decoder?.release() }
+            runCatching { first.encoder?.stop() }
+            runCatching { first.encoder?.release() }
+            all.forEach { release(it) }
             runCatching { route(false) }
             runCatching { audioManager.mode = previousAudioMode }
-            media.free()
+            all.forEach { it.media.free() }
         }
     }
 
@@ -233,12 +332,12 @@ class CallAudio(
         }
     }
 
-    /** An exception on an audio thread ends the call rather than the process. */
-    private inline fun guarded(block: () -> Unit) {
+    /** An exception on an audio thread ends that leg rather than the process. */
+    private inline fun guarded(leg: Leg, block: () -> Unit) {
         try {
             block()
         } catch (e: Exception) {
-            dropped(connectionClosed = false)
+            dropped(leg, connectionClosed = false)
         }
     }
 
@@ -276,26 +375,26 @@ class CallAudio(
      * Follow the decoder to whatever it actually produces. Android's Opus
      * decoder always outputs 48 kHz, whatever rate it was configured with;
      * played into a 16 kHz track that was three times too slow, and overran the
-     * playback cap constantly. Only ever called on the receiving thread, which
-     * is the only user of [track] until teardown.
+     * playback cap constantly. Only ever called on the leg's receiving thread,
+     * which is the only user of its track until teardown.
      */
-    private fun retune(format: MediaFormat) {
+    private fun retune(leg: Leg, format: MediaFormat) {
         val rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
         val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
             format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
         } else {
             1
         }
-        if (rate == playbackRate && channels == playbackChannels) return
+        if (rate == leg.playbackRate && channels == leg.playbackChannels) return
         val replacement = buildTrack(rate, channels)
-        track?.let { old ->
+        leg.track?.let { old ->
             runCatching { old.stop() }
             old.release()
         }
         replacement.play()
-        track = replacement
-        playbackRate = rate
-        playbackChannels = channels
+        leg.track = replacement
+        leg.playbackRate = rate
+        leg.playbackChannels = channels
     }
 
     private fun encoderFormat(): MediaFormat =
@@ -358,10 +457,18 @@ class CallAudio(
             if (muted) {
                 // Dropped, not kept: unmuting must not send what was said while muted.
                 encoded.clear()
+                micFrames.clear()
                 continue
             }
-            feed(codec, pcm, frameBytes)
-            drainEncoder(codec, info)
+            if (hosting) {
+                val samples = ShortArray(samplesPerFrame) { i ->
+                    ((pcm[2 * i].toInt() and 0xff) or (pcm[2 * i + 1].toInt() shl 8)).toShort()
+                }
+                while (!micFrames.offer(samples)) micFrames.poll()
+            } else {
+                feed(codec, pcm, frameBytes)
+                drainEncoder(codec, info, encoded)
+            }
         }
     }
 
@@ -379,7 +486,7 @@ class CallAudio(
      * fell behind whenever the codec produced two at once — and never send
      * its setup data as if it were audio.
      */
-    private fun drainEncoder(codec: MediaCodec, info: MediaCodec.BufferInfo) {
+    private fun drainEncoder(codec: MediaCodec, info: MediaCodec.BufferInfo, into: ArrayBlockingQueue<ByteArray>) {
         while (true) {
             val index = codec.dequeueOutputBuffer(info, 0)
             if (index < 0) return
@@ -392,7 +499,7 @@ class CallAudio(
                 // Anything larger than the core carries is dropped rather than
                 // cut: half an Opus packet is noise, not quieter speech.
                 if (packet.size <= maxPayload) {
-                    while (!encoded.offer(packet)) encoded.poll()
+                    while (!into.offer(packet)) into.poll()
                 }
             }
             codec.releaseOutputBuffer(index, false)
@@ -401,19 +508,53 @@ class CallAudio(
 
     // --- sending ---------------------------------------------------------------
 
-    /** One frame every [frameMs], on a clock that does not drift. */
+    /** One frame every [frameMs] on every leg, on a clock that does not drift. */
     private fun sendLoop() {
         val frameNanos = frameMs * 1_000_000L
         var deadline = System.nanoTime()
         val silence = ByteArray(0)
+        val info = MediaCodec.BufferInfo()
         while (running) {
-            val packet = if (muted) null else encoded.poll()
-            if (packet == null) stats.sentSilence++ else stats.sentAudio++
-            if (!media.send(packet ?: silence)) {
-                // Refused because the connection is gone: whichever of the two
-                // threads notices first, a closed connection means the same.
-                dropped(connectionClosed = true)
-                return
+            val open = legs.filter { it.open }
+            if (open.isEmpty()) return
+            if (open.size == 1 && !hosting) {
+                val packet = if (muted) null else encoded.poll()
+                if (packet == null) stats.sentSilence++ else stats.sentAudio++
+                if (!open[0].media.send(packet ?: silence)) {
+                    // Refused because the connection is gone: whichever of the
+                    // two threads notices first, a closed connection means the same.
+                    dropped(open[0], connectionClosed = true)
+                }
+            } else {
+                // Host: each leg's next frame, taken once this tick, mixed into
+                // everyone else's.
+                val mic = if (muted) null else micFrames.poll()
+                val latest = open.associateWith { it.mix.poll() }
+                for ((index, leg) in open.withIndex()) {
+                    var mixed: IntArray? = mic?.let { m -> IntArray(samplesPerFrame) { m[it].toInt() } }
+                    for ((other, pcm) in latest) {
+                        if (other === leg || pcm == null) continue
+                        val sum = mixed ?: IntArray(samplesPerFrame)
+                        for (i in 0 until samplesPerFrame) sum[i] += pcm[i].toInt()
+                        mixed = sum
+                    }
+                    val codec = leg.encoder
+                    if (mixed != null && codec != null) {
+                        val bytes = ByteArray(frameBytes)
+                        for (i in 0 until samplesPerFrame) {
+                            val v = mixed[i].coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                            bytes[2 * i] = (v and 0xff).toByte()
+                            bytes[2 * i + 1] = (v shr 8).toByte()
+                        }
+                        feed(codec, bytes, frameBytes)
+                        drainEncoder(codec, info, leg.out)
+                    }
+                    val packet = if (mixed == null) null else leg.out.poll()
+                    if (index == 0) {
+                        if (packet == null) stats.sentSilence++ else stats.sentAudio++
+                    }
+                    if (!leg.media.send(packet ?: silence)) dropped(leg, connectionClosed = true)
+                }
             }
             deadline += frameNanos
             val now = System.nanoTime()
@@ -429,57 +570,85 @@ class CallAudio(
 
     // --- receiving ---------------------------------------------------------------
 
-    private fun receiveLoop() {
-        val codec = decoder ?: return
+    private fun receiveLoop(leg: Leg) {
+        val codec = leg.decoder ?: return
         val info = MediaCodec.BufferInfo()
         var lastHeard = System.nanoTime()
-        while (running) {
-            val received = media.receive()
-            afterReceive?.invoke()
+        while (running && leg.open) {
+            val received = leg.media.receive()
+            afterReceive?.invoke(leg.media)
             when (received) {
                 is MediaReceive.Audio -> {
                     lastHeard = System.nanoTime()
                     stats.receivedAudio++
-                    announceConnected()
+                    announceConnected(leg)
                     feed(codec, received.frame, received.frame.size)
-                    drainDecoder(codec, info)
+                    drainDecoder(leg, codec, info)
                 }
                 MediaReceive.Silence -> {
                     lastHeard = System.nanoTime()
                     stats.receivedSilence++
-                    announceConnected()
+                    leg.level *= 0.8f
+                    announceConnected(leg)
                 }
                 MediaReceive.Nothing -> {
                     if (System.nanoTime() - lastHeard > TimeUnit.SECONDS.toNanos(DROP_AFTER_SECONDS)) {
-                        dropped(connectionClosed = false)
+                        dropped(leg, connectionClosed = false)
                         return
                     }
                 }
                 MediaReceive.Closed -> {
-                    if (running) dropped(connectionClosed = true)
+                    if (running) dropped(leg, connectionClosed = true)
                     return
                 }
             }
         }
     }
 
-    private fun drainDecoder(codec: MediaCodec, info: MediaCodec.BufferInfo) {
+    private fun drainDecoder(leg: Leg, codec: MediaCodec, info: MediaCodec.BufferInfo) {
         while (true) {
             val index = codec.dequeueOutputBuffer(info, CODEC_TIMEOUT_US)
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                retune(codec.outputFormat)
+                retune(leg, codec.outputFormat)
                 continue
             }
             if (index < 0) return
             val buffer = codec.getOutputBuffer(index)
-            val out = track
+            val out = leg.track
             if (buffer != null && out != null && info.size > 0) {
                 val pcm = ByteArray(info.size)
                 buffer.position(info.offset)
                 buffer.get(pcm)
                 play(out, pcm)
+                keepForMix(leg, pcm)
             }
             codec.releaseOutputBuffer(index, false)
+        }
+    }
+
+    /**
+     * How loud this leg is, and — for the host of a group call — a copy at
+     * 16 kHz mono for everyone else's mix. Android's decoder gives 48 kHz.
+     */
+    private fun keepForMix(leg: Leg, pcm: ByteArray) {
+        val channels = leg.playbackChannels.coerceAtLeast(1)
+        val frames = pcm.size / (2 * channels)
+        if (frames == 0) return
+        val step = leg.playbackRate.toDouble() / sampleRate
+        val count = minOf(samplesPerFrame, (frames / step).toInt())
+        val samples = ShortArray(samplesPerFrame)
+        var energy = 0.0
+        for (i in 0 until count) {
+            val at = (i * step).toInt() * channels * 2
+            val v = ((pcm[at].toInt() and 0xff) or (pcm[at + 1].toInt() shl 8)).toShort()
+            samples[i] = v
+            val f = v / 32768.0
+            energy += f * f
+        }
+        val rms = kotlin.math.sqrt(energy / maxOf(count, 1)).toFloat()
+        leg.level = leg.level * 0.8f + rms * 0.2f
+        if (hosting) {
+            while (!leg.mix.offer(samples)) leg.mix.poll()
         }
     }
 
@@ -498,20 +667,25 @@ class CallAudio(
         }
     }
 
-    private fun announceConnected() {
-        if (connected.compareAndSet(false, true)) onConnected?.invoke()
+    private fun announceConnected(leg: Leg) {
+        if (leg.connected.compareAndSet(false, true)) leg.onConnected?.invoke()
     }
 
-    private fun dropped(connectionClosed: Boolean) {
-        val wasRunning = running
-        running = false
-        media.close()
-        if (wasRunning && !stopped.get()) onDropped?.invoke(connectionClosed)
+    /** A leg is over. The call goes on while any leg is open; the host decides from `onDropped`. */
+    private fun dropped(leg: Leg, connectionClosed: Boolean) {
+        val wasOpen = leg.open
+        leg.open = false
+        leg.media.close()
+        if (legs.none { it.open }) running = false
+        if (wasOpen && !stopped.get()) leg.onDropped?.invoke(connectionClosed)
     }
 
     private companion object {
         /** 200 ms of encoded audio waiting for the sender, at most. */
         const val MAX_QUEUED_PACKETS = 10
+
+        /** A host mixes at most 100 ms behind any one person. */
+        const val MAX_MIX_FRAMES = 5
 
         /** 400 ms of received audio waiting to be played, at most. */
         const val MAX_QUEUED_PLAYBACK_FRAMES = 20

@@ -3,6 +3,7 @@ package app.void
 import android.content.Context
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.asImageBitmap
@@ -374,6 +375,10 @@ class AppState(
     var isLocked by mutableStateOf(false)
         private set
 
+    /** Whether read receipts go out and come in (D-051). */
+    var readReceipts by mutableStateOf(true)
+        @JvmName("assignReadReceipts") private set
+
     var pinState by mutableStateOf(PinState(hasPin = false, hasDuressPin = false))
         private set
 
@@ -401,6 +406,23 @@ class AppState(
     private var reconnectDelayMs = 5_000L
     private var reconnectJob: Job? = null
     private var callHost: CallHost? = null
+
+    /** How many more people the call this end hosts can take (D-053). */
+    var callRoom by mutableIntStateOf(0)
+        private set
+
+    /** The adding-someone sheet on the call screen. */
+    var showingAddToCall by mutableStateOf(false)
+
+    /** Host: everyone added beyond the first person, by fingerprint hex. */
+    private val extraLegs = mutableMapOf<String, ExtraLeg>()
+
+    private class ExtraLeg(val fingerprint: ByteArray) {
+        var callId = ByteArray(0)
+        var host: CallHost? = null
+        var media: CallMedia? = null
+        var audioLeg: Int? = null
+    }
     private var callAudio: CallAudio? = null
     private var callMedia: CallMedia? = null
 
@@ -470,6 +492,7 @@ class AppState(
         val retention: RetentionPolicy,
         val pinState: PinState,
         val blocked: List<BlockedContact>,
+        val readReceipts: Boolean,
     )
 
     private suspend fun loadStoredState() {
@@ -479,7 +502,7 @@ class AppState(
             val histories = mutableMapOf<String, List<StoredMessage>>()
             for (contact in contacts) histories[contact.key] = e.messages(contact.fingerprint)
             for (group in groups) histories[group.key] = e.messages(group.id)
-            Stored(contacts, groups, histories, e.protectionAcknowledged, e.inviteName, e.retention, e.pinState, e.blockedContacts())
+            Stored(contacts, groups, histories, e.protectionAcknowledged, e.inviteName, e.retention, e.pinState, e.blockedContacts(), e.readReceipts)
         }
         groups = stored.groups
         applyContacts(stored.contacts)
@@ -487,6 +510,7 @@ class AppState(
         if (stored.acknowledged) protectionAcknowledged = true
         inviteName = stored.inviteName
         retention = stored.retention
+        readReceipts = stored.readReceipts
         pinState = stored.pinState
         blockedContacts = stored.blocked
         loadProfilePictures()
@@ -611,6 +635,7 @@ class AppState(
             }
             sortConversations()
             for ((fp, text) in retrieved.messages) announce(fp.toHex(), text)
+            if (visibleConversation in arrived) markVisibleConversationRead()
         }
         if (update.profileChanges.isNotEmpty()) loadProfilePictures()
         shownInvite?.let { shown ->
@@ -727,6 +752,29 @@ class AppState(
         conversations = conversations.map { if (it.key == key && it.unread != 0) it.copy(unread = 0) else it }
         selectedTab = MainTab.CHATS
         openChat = key
+        markVisibleConversationRead()
+    }
+
+    /**
+     * The conversation on screen, with Void in front and unlocked, has been
+     * read: the engine sends a read receipt if the user allows them (D-051).
+     */
+    fun markVisibleConversationRead() {
+        val key = visibleConversation ?: return
+        if (isLocked || !inForeground) return
+        scope.launch { onEngine { it.markRead(key.fromHex()) } }
+    }
+
+    fun setReadReceipts(on: Boolean) {
+        readReceipts = on
+        scope.launch {
+            try {
+                onEngine { it.setReadReceipts(on) }
+            } catch (e: VoidException) {
+                lastError = e.message
+                readReceipts = onEngine { it.readReceipts }
+            }
+        }
     }
 
     fun closeConversation() {
@@ -881,7 +929,11 @@ class AppState(
             removeViewedFiles()
         }
         backgroundedAt = null
+        markVisibleConversationRead()
         Notifier.clearCall(context)
+        // Started from the front, where Android allows it; it then outlasts
+        // the activity (D-052).
+        if (prefs.stayConnected) StayConnectedService.start(context)
         reconnectDelayMs = 5_000
         reconnectJob?.cancel()
         reconnectJob = null
@@ -1601,7 +1653,10 @@ class AppState(
 
     /** The phone's own lock said yes, for a Void with no PIN. */
     fun unlockedWithDevice() {
-        if (!pinState.hasPin) isLocked = false
+        if (!pinState.hasPin) {
+            isLocked = false
+            markVisibleConversationRead()
+        }
     }
 
     /** The phone no longer has a screen lock to ask for: nothing to unlock with but itself. */
@@ -1617,6 +1672,7 @@ class AppState(
     suspend fun enterPin(pin: String): Boolean = when (checkPin(pin)) {
         PinCheck.UNLOCK -> {
             isLocked = false
+            markVisibleConversationRead()
             true
         }
         PinCheck.DURESS -> {
@@ -1768,6 +1824,7 @@ class AppState(
     /** Ask for the disclosure before answering. See [requestCall]. */
     fun requestAnswer() {
         ringer.stop()
+        Notifier.clearCall(context)
         val call = activeCall ?: return
         if (call.phase != CallPhase.INCOMING) return
         pendingDisclosure = PendingCall(call.fingerprint, isAnswering = true, video = call.video)
@@ -1901,7 +1958,7 @@ class AppState(
         audio.onDropped = { connectionClosed -> scope.launch { mediaDropped(callId, connectionClosed) } }
         // Every call, voice too: a voice call gets pictures the moment either
         // end turns a camera on (D-041).
-        audio.afterReceive = { videoSlot?.drainRemote() }
+        audio.afterReceive = { media -> videoSlot?.drainRemote(media) }
         try {
             // A video call is held at arm's length: loudspeaker. A voice call
             // starts at the ear, with a button to change it.
@@ -1953,6 +2010,11 @@ class AppState(
                 if (callAudio == null) return@launch
                 if (ticks % 2 == 0) statsTick++
                 ticks++
+                // Host of a group video call: show the one speaking (D-053).
+                if (extraLegs.isNotEmpty()) callVideo?.setSpeaker(callAudio?.loudestLeg)
+                if (ticks % 4 == 0 && activeCall?.role == CallRole.CALLER) {
+                    callRoom = onEngine { it.callRoom }
+                }
                 callMedia?.let { media ->
                     val can = media.isVideo || media.peerCanSwitch
                     if (can != canTurnOnVideo) canTurnOnVideo = can
@@ -1981,6 +2043,10 @@ class AppState(
      * the wire either way.
      */
     fun toggleCamera() {
+        if (activeCall?.group == true && !sendingVideo) {
+            showNotice("Video can't be turned on during a group call.")
+            return
+        }
         val video = callVideo
         if (sendingVideo && video != null) {
             video.setCamera(!video.isCameraOn)
@@ -2050,6 +2116,7 @@ class AppState(
      */
     private fun mediaDropped(callId: ByteArray, connectionClosed: Boolean) {
         if (activeCall?.callId?.contentEquals(callId) != true) return
+        if (firstPersonLeft()) return
         if (connectionClosed) {
             endCall(CallEndReason.HUNG_UP, "Call ended.")
         } else {
@@ -2064,7 +2131,10 @@ class AppState(
                 // the UI's own guard on the same rule.
                 if (activeCall != null) return
                 isCallMinimized = false
-                activeCall = CallSession(event.fingerprint, event.callId, CallRole.CALLEE, CallPhase.INCOMING, video = event.video)
+                activeCall = CallSession(
+                    event.fingerprint, event.callId, CallRole.CALLEE, CallPhase.INCOMING,
+                    video = event.video, group = event.group,
+                )
                 ringer.start()
                 if (!inForeground) {
                     Notifier.incomingCall(context, prefs.notificationContent, name(event.fingerprint.toHex()), event.fingerprint.toHex(), event.video)
@@ -2079,7 +2149,27 @@ class AppState(
                 }
             }
             is CallEvent.Ended -> {
-                if (activeCall?.callId?.contentEquals(event.callId) == true) finishCall(event.reason.plainLanguage)
+                val key = event.fingerprint.toHex()
+                val leg = extraLegs[key]
+                if (leg != null && leg.callId.contentEquals(event.callId)) {
+                    dropLeg(key, endInEngine = false, notice = "${name(key)} left the call.")
+                    return
+                }
+                if (activeCall?.callId?.contentEquals(event.callId) == true) {
+                    if (firstPersonLeft()) return
+                    finishCall(event.reason.plainLanguage)
+                }
+            }
+            is CallEvent.Roster -> {
+                val call = activeCall ?: return
+                if (!call.callId.contentEquals(event.callId)) return
+                activeCall = call.copy(
+                    group = true,
+                    others = event.members.map { (fingerprint, hostName) ->
+                        val name = knownName(fingerprint) ?: hostName.ifBlank { "Someone" }
+                        CallParticipant(fingerprint.toHex(), name, connected = true)
+                    },
+                )
             }
             is CallEvent.Missed -> {
                 val key = event.fingerprint.toHex()
@@ -2087,6 +2177,20 @@ class AppState(
                 if (!inForeground) Notifier.missedCall(context, prefs.notificationContent, name(key), key)
             }
         }
+    }
+
+    /** Decline from the incoming-call notification, without opening Void. */
+    fun declineIncoming() {
+        if (activeCall?.phase == CallPhase.INCOMING) hangUp()
+    }
+
+    /**
+     * D-052: keep Void running in the background, so messages are notified
+     * and calls ring with the phone locked. Costs battery; off stops it.
+     */
+    fun setStayConnected(on: Boolean) {
+        prefs.updateStayConnected(on)
+        if (on) StayConnectedService.start(context) else StayConnectedService.stop(context)
     }
 
     /** Hang up, decline, or cancel — the one button the call screens have. */
@@ -2099,8 +2203,159 @@ class AppState(
     /** Tell the engine, then tear down. The engine clears its own state whether or not the signal gets out. */
     private fun endCall(reason: CallEndReason, summary: String) {
         val call = activeCall ?: return
-        scope.launch { runCatching { onEngine { it.endCall(call.fingerprint, reason) } } }
+        val everyone = listOf(call.fingerprint) + extraLegs.values.map { it.fingerprint }
+        scope.launch {
+            for (fingerprint in everyone) runCatching { onEngine { it.endCall(fingerprint, reason) } }
+        }
         finishCall(summary)
+    }
+
+    // --- group calls (D-053) ----------------------------------------------------------
+
+    /**
+     * Whether the call screen offers adding someone: this end placed the call,
+     * it is connected, and there is room. A voice call that turned video on
+     * (D-041) cannot become a group call.
+     */
+    val canAddToCall: Boolean
+        get() {
+            val call = activeCall ?: return false
+            if (call.role != CallRole.CALLER || call.phase != CallPhase.ACTIVE) return false
+            return callRoom > 0 && (call.video || !(sendingVideo || receivingVideo))
+        }
+
+    /** Contacts who could be added to the call now. */
+    val addableToCall: List<ConversationSummary>
+        get() {
+            val call = activeCall ?: return emptyList()
+            val on = setOf(call.fingerprint.toHex()) + call.others.map { it.key }
+            return conversations.filter { !it.isGroup && it.key !in on }
+        }
+
+    /** Host: ring someone else into the call, on a leg of its own. */
+    fun addToCall(fingerprint: ByteArray) {
+        showingAddToCall = false
+        val call = activeCall ?: return
+        val key = fingerprint.toHex()
+        if (!canAddToCall || key in extraLegs || call.fingerprint.contentEquals(fingerprint)) return
+        val tor = torBox.handle ?: run {
+            lastError = "Void isn't connected yet. Calls need the network."
+            return
+        }
+        activeCall = call.copy(group = true, others = call.others + CallParticipant(key, name(key), connected = false))
+        val leg = ExtraLeg(fingerprint)
+        extraLegs[key] = leg
+        val video = call.video
+        scope.launch {
+            val host = withContext(Dispatchers.IO) {
+                runCatching { CallHost.publish(tor, File(context.cacheDir, "call-${System.nanoTime()}").absolutePath) }
+                    .getOrNull()
+            }
+            if (extraLegs[key] !== leg || stopped) {
+                host?.release()
+                return@launch
+            }
+            if (host == null) {
+                dropLeg(key, endInEngine = false, notice = "Couldn't set up a connection to add them.")
+                return@launch
+            }
+            leg.host = host
+            try {
+                val credentials = onEngine {
+                    it.addToCall(fingerprint, host.address, VoidCore.callPort(), System.currentTimeMillis() / 1000)
+                }
+                if (extraLegs[key] !== leg) {
+                    runCatching { onEngine { it.endCall(fingerprint, CallEndReason.HUNG_UP) } }
+                    return@launch
+                }
+                leg.callId = credentials.callId
+                callRoom = onEngine { it.callRoom }
+                val legCredentials = Engine.CallCredentials(
+                    credentials.callId, credentials.mediaSecret, credentials.address, credentials.port, video,
+                )
+                val media = withContext(Dispatchers.IO) { host.accept(legCredentials) }
+                legConnected(key, leg, media)
+            } catch (e: VoidException) {
+                val notice = if (e.status == VoidStatus.TOO_LARGE) "The call is full." else "Couldn't add them."
+                dropLeg(key, endInEngine = false, notice = notice)
+            }
+        }
+    }
+
+    /** Host: someone added has dialled in. Their audio joins the mix. */
+    private fun legConnected(key: String, leg: ExtraLeg, media: CallMedia?) {
+        val audio = callAudio
+        if (extraLegs[key] !== leg || audio == null || stopped) {
+            media?.let { it.close(); it.free() }
+            return
+        }
+        if (media == null) {
+            dropLeg(key, endInEngine = true, notice = "${name(key)} didn't answer.")
+            return
+        }
+        leg.media = media
+        leg.audioLeg = audio.addLeg(
+            media,
+            onConnected = { scope.launch { legHeard(key) } },
+            onDropped = { scope.launch { legLeft(key) } },
+        )
+        callVideo?.addLeg(media)
+    }
+
+    private fun legHeard(key: String) {
+        val leg = extraLegs[key] ?: return
+        activeCall = activeCall?.let { call ->
+            call.copy(others = call.others.map { if (it.key == key) it.copy(connected = true) else it })
+        }
+        scope.launch { onEngine { it.markCallConnected(leg.fingerprint) } }
+    }
+
+    /** A leg's media ended: theirs, or the first person's if they were moved up. */
+    private fun legLeft(key: String) {
+        if (key in extraLegs) {
+            dropLeg(key, endInEngine = true, notice = "${name(key)} left the call.")
+        } else if (activeCall?.fingerprint?.toHex() == key) {
+            if (!firstPersonLeft()) endCall(CallEndReason.HUNG_UP, "Call ended.")
+        }
+    }
+
+    /** Host: take someone off the call. */
+    private fun dropLeg(key: String, endInEngine: Boolean, notice: String) {
+        val leg = extraLegs.remove(key) ?: return
+        val media = leg.media
+        if (media != null) callVideo?.removeLeg(media)
+        // removeLeg frees the media; without one in the mix, free it here.
+        leg.audioLeg?.let { callAudio?.removeLeg(it) } ?: media?.let { it.close(); it.free() }
+        leg.host?.release()
+        activeCall = activeCall?.let { call -> call.copy(others = call.others.filter { it.key != key }) }
+        if (endInEngine) scope.launch { runCatching { onEngine { it.endCall(leg.fingerprint, CallEndReason.HUNG_UP) } } }
+        showNotice(notice)
+        scope.launch { callRoom = onEngine { it.callRoom } }
+    }
+
+    /**
+     * Host: the first person called has gone, but others are still on. The
+     * call goes on with one of them in their place. False when nobody else is,
+     * and the call is over.
+     */
+    private fun firstPersonLeft(): Boolean {
+        val call = activeCall ?: return false
+        if (call.role != CallRole.CALLER) return false
+        val (key, leg) = extraLegs.entries.firstOrNull { it.value.media != null }?.toPair() ?: return false
+        val gone = call.fingerprint
+        scope.launch { runCatching { onEngine { it.endCall(gone, CallEndReason.HUNG_UP) } } }
+        extraLegs.remove(key)
+        callHost?.release()
+        callHost = leg.host
+        callMedia = leg.media
+        activeCall = call.copy(
+            fingerprint = leg.fingerprint,
+            callId = leg.callId,
+            group = true,
+            others = call.others.filter { it.key != key },
+        )
+        showNotice("${name(gone.toHex())} left the call.")
+        return true
     }
 
     /** Tear down local call state. Always safe to call twice. */
@@ -2123,6 +2378,11 @@ class AppState(
         callAudio = null
         callHost?.release()
         callHost = null
+        // Their media is closed and freed with the audio; only the services are left.
+        extraLegs.values.forEach { it.host?.release() }
+        extraLegs.clear()
+        callRoom = 0
+        showingAddToCall = false
         activeCall = null
         isMuted = false
         isSpeaker = false

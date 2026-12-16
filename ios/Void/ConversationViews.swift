@@ -975,7 +975,7 @@ private struct MessageBubble: View {
                 }
                 Image(systemName: deliveryIcon)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(message.delivery == .deposited || message.delivery == .collected ? Theme.accent : .secondary)
+                    .foregroundStyle(message.delivery == .read ? Theme.accent : .secondary)
                     .accessibilityHidden(true)
             }
         }
@@ -990,6 +990,7 @@ private struct MessageBubble: View {
         case .queued: return "clock"
         case .deposited: return "checkmark"
         case .collected: return "checkmark.circle"
+        case .read: return "checkmark.circle.fill"
         case .failed: return "exclamationmark.circle"
         case .received: return ""
         }

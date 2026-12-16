@@ -26,10 +26,10 @@ import app.voidmessenger.R
  *
  * Every notification here is made on this phone, by Void, from something it
  * has already received and decrypted. None goes through Google: there is no
- * push server, and no token anyone holds. The cost is when they can arrive:
- * only while Void is running — open, or in the background until Android stops
- * it. A message sent while Void isn't running shows up when it is next opened.
- * The settings screen says so.
+ * push server, and no token anyone holds. They arrive while Void is running,
+ * which [StayConnectedService] keeps it doing in the background, screen off
+ * and phone locked included (D-052). An incoming call rings on the lock
+ * screen, full screen, with Answer and Decline.
  *
  * ## What one says
  *
@@ -43,6 +43,11 @@ object Notifier {
 
     private const val MESSAGES = "void-messages"
     private const val CALLS = "void-incoming-calls"
+    /** Silent: [Ringer] rings and buzzes, as the phone's ringtone setting says. */
+    private const val RINGING = "void-ringing"
+
+    const val ACTION_ANSWER = "app.void.ANSWER"
+    const val ACTION_SHOW_CALL = "app.void.SHOW_CALL"
 
     /** CallService's ongoing notification is 1. */
     private const val CALL_NOTIFICATION = 2
@@ -59,6 +64,14 @@ object Notifier {
         manager.createNotificationChannel(
             NotificationChannel(CALLS, "Incoming calls", NotificationManager.IMPORTANCE_HIGH).apply {
                 description = "Someone is calling, or called while you were away."
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+            },
+        )
+        manager.createNotificationChannel(
+            NotificationChannel(RINGING, "Ringing", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "A call ringing while Void isn't on screen, on the lock screen too."
+                setSound(null, null)
+                enableVibration(false)
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             },
         )
@@ -81,10 +94,63 @@ object Notifier {
         post(context, MESSAGES, content, title, body, conversation, nextId++)
     }
 
+    /**
+     * A call ringing while Void is not on screen: full screen over the lock
+     * screen where Android allows it, otherwise a heads-up, with Answer and
+     * Decline. Answer opens Void, which shows the call disclosure first, as
+     * any call.
+     */
     fun incomingCall(context: Context, content: NotificationContent, from: String, conversation: String, video: Boolean) {
+        if (!isAllowed(context)) return
         val kind = if (video) "video call" else "call"
-        val title = if (content == NotificationContent.GENERIC) null else from
-        post(context, CALLS, content, title, "Incoming Void $kind", conversation, CALL_NOTIFICATION)
+        val who = if (content == NotificationContent.GENERIC) "Void" else from
+        val show = Intent(context, MainActivity::class.java)
+            .setAction(ACTION_SHOW_CALL)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val full = PendingIntent.getActivity(
+            context, CALL_NOTIFICATION, show, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val answer = PendingIntent.getActivity(
+            context,
+            CALL_NOTIFICATION + 1,
+            Intent(show).setAction(ACTION_ANSWER),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val decline = PendingIntent.getBroadcast(
+            context,
+            CALL_NOTIFICATION + 2,
+            Intent(context, CallActionReceiver::class.java).setAction(CallActionReceiver.ACTION_DECLINE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        // What the lock screen shows of it when contents are hidden.
+        val public = Notification.Builder(context, RINGING)
+            .setSmallIcon(R.drawable.ic_stat_void)
+            .setContentTitle("Incoming Void $kind")
+            .build()
+        val builder = Notification.Builder(context, RINGING)
+            .setSmallIcon(R.drawable.ic_stat_void)
+            .setContentTitle(who)
+            .setContentText("Incoming Void $kind")
+            .setCategory(Notification.CATEGORY_CALL)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setContentIntent(full)
+            .setFullScreenIntent(full, true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(public)
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            builder.setStyle(
+                Notification.CallStyle.forIncomingCall(
+                    android.app.Person.Builder().setName(who).build(),
+                    decline,
+                    answer,
+                ).setIsVideo(video),
+            )
+        } else {
+            builder.addAction(Notification.Action.Builder(null, "Decline", decline).build())
+            builder.addAction(Notification.Action.Builder(null, "Answer", answer).build())
+        }
+        context.getSystemService(NotificationManager::class.java)?.notify(CALL_NOTIFICATION, builder.build())
     }
 
     fun missedCall(context: Context, content: NotificationContent, from: String, conversation: String) {

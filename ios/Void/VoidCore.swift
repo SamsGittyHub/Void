@@ -910,6 +910,38 @@ final class VoidCore: @unchecked Sendable {
         try check(void_engine_set_retention(handle, policy.code, now))
     }
 
+    // MARK: Receipts (D-051)
+
+    /// Mark everything received from `fingerprint` read; sends a read
+    /// receipt if allowed. Returns how many messages changed.
+    @discardableResult
+    func markRead(_ fingerprint: Data) -> Int {
+        Int(fingerprint.withUnsafeBytes {
+            void_engine_mark_read(handle, $0.bindMemory(to: UInt8.self).baseAddress)
+        })
+    }
+
+    var readReceipts: Bool { void_engine_read_receipts(handle) }
+
+    func setReadReceipts(_ on: Bool) throws {
+        try check(void_engine_set_read_receipts(handle, on))
+    }
+
+    /// This phone's push tokens (D-052). An empty `alert` turns pushes off.
+    func setPushTokens(alert: Data, voip: Data, production: Bool) throws {
+        try check(
+            alert.withUnsafeBytes { a in
+                voip.withUnsafeBytes { v in
+                    void_engine_set_push_tokens(
+                        handle, a.bindMemory(to: UInt8.self).baseAddress, UInt(a.count),
+                        v.bindMemory(to: UInt8.self).baseAddress, UInt(v.count), production)
+                }
+            })
+    }
+
+    /// Whether the relay has this phone's current push registration.
+    var pushRegistered: Bool { void_engine_push_registered(handle) }
+
     func setDisappearingTimer(_ timer: DisappearingTimer, for fingerprint: Data, now: UInt64) throws {
         try check(
             fingerprint.withUnsafeBytes {
@@ -1238,6 +1270,8 @@ enum DeliveryState {
     case collected
     case failed
     case received
+    /// Outgoing: they have seen it. Incoming: this user has (D-051).
+    case read
 
     /// The byte `void_engine_messages` encodes.
     init(code: UInt8) {
@@ -1246,6 +1280,7 @@ enum DeliveryState {
         case 1: self = .deposited
         case 2: self = .collected
         case 3: self = .failed
+        case 5: self = .read
         default: self = .received
         }
     }
@@ -1259,6 +1294,7 @@ enum DeliveryState {
         case .collected: return "Delivered"
         case .failed: return "Could not send"
         case .received: return ""
+        case .read: return "Read"
         }
     }
 }

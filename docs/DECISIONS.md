@@ -1841,6 +1841,7 @@ than technical, and making it in code would be pretending otherwise.
 with the anonymity-set argument for on-by-default recorded but not acted on.
 Changing it is one field in `Settings::default()`. The UI is built so that
 either default is presented honestly (FR-UI-06).
+*Superseded by D-052: on iOS, push is now always on.*
 
 **PRD §13.5 — Path A versus Path B.** The PRD recommends Path B and this
 codebase implements it. §2.3's own caveat stands: if the product's purpose is
@@ -1945,6 +1946,8 @@ photo or video and sending it straight from a chat.
   relay that can reach Apple's push service and an Apple push key: FR-NOTIF-03's
   rotating wake identifier is designed and the relay accepts registrations, but
   nothing sends a push yet. The settings screen says all of this.
+  *Superseded by D-052, which sends real pushes on iOS and keeps Android
+  connected in the background.*
 - **What a notification says** is the user's choice, least revealing first, and
   defaults to the store's own default: only that something arrived
   (FR-NOTIF-06). The conversation a notification is about is kept with it only
@@ -2341,3 +2344,106 @@ and an APK that does not show it under `apksigner verify --print-certs` is not
 Void's. Losing the key means no installed copy can ever be updated — Android
 refuses an update signed by another key, and there is no Play App Signing
 behind it to recover from. It needs a backup somewhere other than that Mac.
+
+## D-051 — Read receipts, and Void kept out of screenshots
+
+**Asked for** by the owner on 16 December: block screenshots and screen
+recording inside Void, and add read receipts — on both apps.
+
+**Screenshots.** Android already set `FLAG_SECURE` (FR-STOR-06), which keeps
+the window out of screenshots, recordings, casting and the app switcher; the
+Privacy settings now say so. iOS has no such switch. What it has is the layer
+a password field draws into, which the system leaves out of screenshots,
+recordings, AirPlay and QuickTime capture. `ScreenShield` moves each window's
+layer into one, so everything Void draws — sheets, alerts, calls — comes out
+black. That layer is not public API, so as well, whenever iOS reports the
+screen is being captured, a cover goes over the app; where the layer cannot be
+found, the cover is the only protection. **Neither can stop a second camera
+pointed at the screen,** and the settings say that too. UI tests pass
+`-uiTestsAllowScreenshots` (DEBUG only), because the end-to-end test reads a
+QR code off a screenshot.
+
+**Receipts.** A new content kind, 8 (PROTOCOL §13a), names messages by a
+16-byte hash of the ratchet message that carried them — nothing is added to
+the message itself. "Delivered" is sent when a message is collected; "read"
+when it is on screen, and only if the reader allows read receipts (on by
+default, as in Signal and WhatsApp). Turning them off is reciprocal: you stop
+seeing others' read ticks too. Groups get neither. A receipt is one more
+sealed record in a send slot that would otherwise have carried cover (D-048),
+so the relay sees nothing new. The contact learns when you were reading.
+
+## D-052 — Notifications when the phone is locked, and calls that ring
+
+**Asked for** by the owner on 16 December: notifications when the phone is
+locked, and calls that ring. Asked how, on iOS, they chose push that is
+always on.
+
+**Why iOS needs push at all.** iOS suspends Void within seconds of leaving
+the screen, so it cannot collect anything. Only Apple's push service can wake
+it, and only the relay knows something arrived. So:
+
+- The phone registers its push tokens and the mailboxes it reads for the next
+  week with the relay (`WakeRegister`, PROTOCOL §10), again when they change
+  and every six hours.
+- A deposit that should wake someone carries a one-byte hint — message or
+  call (`DepositWake`, frame 15). Receipts, confirmations and cover carry
+  none, so they never buzz a phone.
+- The relay pushes "New message" (after up to 5 s of random delay) or a VoIP
+  push for a call. A push carries no sender, text or mailbox.
+- A VoIP push must become a CallKit call at once, before Void can decrypt
+  the offer, so a call rings on the lock screen as "Void call". Who it is
+  from shows once Void is opened, before answering, with the call disclosure
+  as before. Answering from the lock screen opens Void; Face ID unlocks it.
+- The relay signs Apple's ES256 token with the `openssl` command line rather
+  than a Rust crate: the P-256 crate pulled in an advisory `cargo deny`
+  refuses (RUSTSEC-2026-0387). It needs `VOID_APNS_KEY` (or
+  `VOID_APNS_KEY_FILE`), `VOID_APNS_KEY_ID`, `VOID_APNS_TEAM_ID` and
+  optionally `VOID_APNS_TOPIC`; without them it logs "pushes: off" and
+  everything else works.
+
+**What it costs**, stated in the notification settings: the relay learns
+which mailboxes belong to one iPhone for the coming week — undoing, for that
+phone, what D-048's daily mailboxes hid — and which deposits are messages and
+calls. Apple learns when the phone is woken. This reverses PRD §13.4's
+off-by-default for iOS.
+
+**Android has no push** — no Firebase, as before. Instead Void stays
+connected: a minimal-priority foreground service with a partial wake lock
+keeps Tor and collection running while the phone is locked (on by default,
+"Stay connected" in Notifications, with a button for the battery-optimisation
+exemption Android needs to leave it alone). An incoming call is a
+full-screen-intent, CallStyle notification that wakes the screen over the
+lock screen and rings until answered or declined; the call screen is shown
+over the lock screen only while a call is on. The cost is battery, and the
+settings say so.
+
+## D-053 — Group calls, with a cap
+
+**Asked for** by the owner on 16 December: more than two people on a call or
+video call, with a cap.
+
+**A star, not a mesh.** Every call in Void is a direct connection between two
+onion services (D-024). A mesh of those multiplies Tor circuits and upload
+with each person; a server that mixes would see everyone's media. So the
+person who places the call hosts it: each person added is an ordinary call
+with the host — their own offer, onion service and media key — and only the
+host knows everyone's address. The host mixes audio for each person
+(everyone but them) and forwards video as speaker view: whoever is loudest,
+switched at keyframes, never re-encoded. A **roster** signal (PROTOCOL §13b.1)
+tells each person who else is on.
+
+**The cap** is what a phone can carry over Tor: **8 people on a voice call, 4
+on a video call**, the host included. The host's upload grows with each
+person, and video over Tor is already near its limit with one (D-041). A
+voice call that turned video on cannot become a group call, and a group voice
+call cannot turn video on.
+
+**What it costs**, said in the add-someone sheet: the host carries the call,
+so when they hang up it ends for everyone, and everyone's audio and video
+pass through their phone — decrypted, as they must be to mix. Each person
+sees the others' names as the host has them. If the first person called
+leaves, the call goes on with the rest.
+
+**Verified:** the engine's tests (`tests/group_calls.rs`) — adding, the cap,
+rosters, a leg leaving. **Not verified:** a group call between apps.
+

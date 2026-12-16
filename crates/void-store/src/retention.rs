@@ -390,6 +390,7 @@ mod tests {
             attachment: None,
             group_post: None,
             notice: false,
+            peer_ref: None,
         };
         // Three days old and an hour old, both kept for thirty days so far.
         let old = d

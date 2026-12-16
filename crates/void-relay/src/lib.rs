@@ -36,6 +36,7 @@
 
 pub mod blobs;
 pub mod protocol;
+pub mod push;
 pub mod server;
 pub mod store;
 

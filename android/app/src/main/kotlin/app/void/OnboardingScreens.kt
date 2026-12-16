@@ -129,9 +129,9 @@ private val doesNotProtect = listOf(
     // Android's version of the iOS line: the push service that is not used here is Google's.
     "What a notification shows" to
         "Void makes its notifications itself, on your phone; nothing goes through " +
-        "Google's push service, so Google's servers see nothing. But a notification " +
-        "shows on your lock screen to anyone holding the phone — choose what it " +
-        "says in Security — and only comes while Void is running.",
+        "Google's push service, so Google's servers see nothing. Void stays running in " +
+        "the background for it, which uses some battery. A notification shows on your " +
+        "lock screen to anyone holding the phone — choose what it says in Security.",
     "Someone watching both ends" to
         "An adversary who can watch your internet connection and your contact's, over " +
         "a long time, may be able to tell you are talking. Void makes this " +

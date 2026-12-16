@@ -62,10 +62,10 @@ struct ProtectionScreen: View {
         ),
         (
             "What a notification shows",
-            "Void makes its notifications itself, on your phone; nothing goes through "
-                + "Apple's push service, so Apple's servers see nothing. But a notification "
-                + "shows on your lock screen to anyone holding the phone — choose what it "
-                + "says in Security — and only comes while Void is running."
+            "When Void is closed, Apple's push service wakes your phone with \"New "
+                + "message\" or a ringing call, and nothing more: no name, no text. Apple sees "
+                + "when your phone is woken. A notification shows on your lock screen to anyone "
+                + "holding the phone — choose what it says in Security."
         ),
         (
             "Someone watching both ends",

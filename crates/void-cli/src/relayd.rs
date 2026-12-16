@@ -53,25 +53,28 @@
 
 use std::sync::Arc;
 
+use void_proto::push::WakeKind;
 use void_proto::wake::WakeSecret;
+use void_relay::push::PushTarget;
 use void_relay::server::{self, NoPush, PushSender, Relay};
 use void_relay::store::Config;
 
-/// A push sender that logs what it would have sent.
-///
-/// A real deployment substitutes an APNs/FCM client here. Note the signature:
-/// it receives a rotating wake identifier and a delay, and nothing else. There
-/// is no parameter it could use to include a sender, a preview, or a queue,
-/// which is FR-NOTIF-01 enforced by the type system rather than by discipline.
+#[path = "apns.rs"]
+mod apns;
+
+/// A push sender that logs what it would have sent: for testing a relay
+/// without an APNs key. Note the signature: where to send and whether it is
+/// a message or a call, nothing else — no parameter could hold a sender, a
+/// preview or a queue, which is FR-NOTIF-01 enforced by the type system.
 struct LoggingPush;
 
 impl PushSender for LoggingPush {
-    fn wake(&self, wake_id: &[u8; 16], delay_seconds: u64) {
-        // Only the first four bytes, and only at debug level: a relay log full
-        // of wake identifiers is a record we promised not to keep.
+    fn wake(&self, target: &PushTarget, kind: WakeKind, delay_seconds: u64) {
+        // Only the first four bytes of the token: a relay log full of push
+        // tokens is a record we promised not to keep.
         eprintln!(
-            "wake {}… in {delay_seconds}s",
-            void_crypto::sha2::hex(&wake_id[..4])
+            "push {kind:?} to {}… in {delay_seconds}s",
+            void_crypto::sha2::hex(&target.alert_token[..4.min(target.alert_token.len())])
         );
     }
 }
@@ -177,12 +180,23 @@ fn main() {
         ..Config::default()
     };
 
-    let push: Box<dyn PushSender> = if std::env::var("VOID_PUSH_LOG").is_ok() {
-        Box::new(LoggingPush)
-    } else {
-        // FR-NOTIF-04 makes push opt-in, so a relay with no push configured is
-        // a perfectly valid deployment and the default.
-        Box::new(NoPush)
+    // D-052: an APNs key in the environment turns on pushes to iPhones.
+    // Without one the relay still works; iPhones are told of messages only
+    // while Void runs.
+    let push: Box<dyn PushSender> = match apns::Apns::from_env() {
+        Ok(Some(apns)) => {
+            eprintln!("pushes: through Apple");
+            Box::new(apns)
+        }
+        Ok(None) if std::env::var("VOID_PUSH_LOG").is_ok() => Box::new(LoggingPush),
+        Ok(None) => {
+            eprintln!("pushes: off (no VOID_APNS_KEY)");
+            Box::new(NoPush)
+        }
+        Err(e) => {
+            eprintln!("pushes: off — {e}");
+            Box::new(NoPush)
+        }
     };
 
     let relay = Arc::new(Relay::new(config, push));

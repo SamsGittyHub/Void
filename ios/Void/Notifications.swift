@@ -4,15 +4,12 @@
 //  message, a call, a call they missed. And the ring of an incoming call while
 //  Void is open.
 //
-//  ## Local, and what that means
+//  ## Local, and pushed
 //
 //  Every notification here is made on this phone, by Void, from something it
-//  has already received and decrypted. None goes through Apple: there is no
-//  push server, and no device token anyone holds (FR-NOTIF-03/04 are about
-//  push, which this is not). The cost of that is when they can arrive: only
-//  while Void is running — open, in the half minute iOS allows after leaving
-//  it, or for as long as a call keeps it going. A message sent while Void is
-//  closed shows up when it is next opened. The settings screen says so.
+//  has already received and decrypted, while Void is running. When it is
+//  not, the relay asks Apple to show one that says only "New message", or to
+//  ring a call through CallKit (Push.swift, D-052).
 //
 //  ## What one says
 //

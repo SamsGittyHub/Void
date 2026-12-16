@@ -280,6 +280,23 @@ object VoidCore {
         outPortAndVideo: IntArray,
     ): String
 
+    /**
+     * Adds a contact to the call this engine hosts (D-053), filling the id and
+     * secret arrays. Returns a [VoidStatus] code: `TOO_LARGE` when it is full.
+     */
+    @JvmStatic external fun engineAddToCall(
+        engineHandle: Long,
+        fingerprint: ByteArray,
+        onionAddress: String,
+        port: Int,
+        now: Long,
+        outCallId: ByteArray,
+        outMediaSecret: ByteArray,
+    ): Int
+
+    /** How many more people the call this engine hosts can take. */
+    @JvmStatic external fun engineCallRoom(engineHandle: Long): Int
+
     /** Ends a call. `reason` matches [CallEndReason.code]. */
     @JvmStatic external fun engineEndCall(engineHandle: Long, fingerprint: ByteArray, reason: Int): Boolean
 
@@ -426,6 +443,13 @@ object VoidCore {
     @JvmStatic external fun retention(engineHandle: Long): Int
 
     @JvmStatic external fun setRetention(engineHandle: Long, code: Int, now: Long): Int
+
+    /** Mark a conversation read; sends a read receipt if allowed (D-051). Count changed, or -1. */
+    @JvmStatic external fun markRead(engineHandle: Long, fingerprint: ByteArray): Int
+
+    @JvmStatic external fun readReceipts(engineHandle: Long): Boolean
+
+    @JvmStatic external fun setReadReceipts(engineHandle: Long, on: Boolean): Int
 
     /** [DisappearingTimer.code], for both people in the conversation. */
     @JvmStatic external fun setDisappearingTimer(engineHandle: Long, fingerprint: ByteArray, code: Int, now: Long): Int
@@ -754,6 +778,15 @@ sealed class CallEvent {
         val address: String,
         val port: Int,
         val video: Boolean,
+        /** One leg of a group call (D-053). */
+        val group: Boolean = false,
+    ) : CallEvent()
+
+    /** Who else is on the group call [fingerprint] hosts (D-053), as the host named them. */
+    class Roster(
+        override val fingerprint: ByteArray,
+        override val callId: ByteArray,
+        val members: List<Pair<ByteArray, String>>,
     ) : CallEvent()
 
     class Answered(override val fingerprint: ByteArray, override val callId: ByteArray) : CallEvent()
@@ -786,12 +819,14 @@ sealed class CallEvent {
                 val fingerprint = reader.bytes(32) ?: break
                 val callId = reader.bytes(16) ?: break
                 val reason = reader.u8() ?: break
-                val address = reader.u32()?.asLength()?.let { reader.string(it) } ?: break
+                val addressBytes = reader.u32()?.asLength()?.let { reader.bytes(it) } ?: break
+                val address = String(addressBytes, Charsets.UTF_8)
                 val port = reader.u16() ?: break
                 val flags = reader.u8() ?: break
                 out.add(
                     when (kind) {
-                        1 -> Incoming(fingerprint, callId, address, port, flags and 1 != 0)
+                        1 -> Incoming(fingerprint, callId, address, port, flags and 1 != 0, flags and 2 != 0)
+                        5 -> Roster(fingerprint, callId, parseRoster(addressBytes))
                         2 -> Answered(fingerprint, callId)
                         3 -> Ended(fingerprint, callId, CallEndReason.from(reason))
                         4 -> Missed(fingerprint, callId)
@@ -800,6 +835,20 @@ sealed class CallEvent {
                 )
             }
             return out
+        }
+
+        /** u8(n) || n × (32 fingerprint || u8(len) || name). */
+        private fun parseRoster(bytes: ByteArray): List<Pair<ByteArray, String>> {
+            val reader = ByteReader(bytes)
+            val count = reader.u8() ?: return emptyList()
+            val members = mutableListOf<Pair<ByteArray, String>>()
+            repeat(count) {
+                val fp = reader.bytes(32) ?: return members
+                val length = reader.u8() ?: return members
+                val name = reader.string(length) ?: return members
+                members += fp to name
+            }
+            return members
         }
     }
 }
@@ -918,7 +967,10 @@ enum class TrustState {
 
 /** Per-message delivery state (NFR-REL-04). */
 enum class DeliveryState {
-    QUEUED, DEPOSITED, COLLECTED, FAILED, RECEIVED;
+    QUEUED, DEPOSITED, COLLECTED, FAILED, RECEIVED,
+
+    /** Outgoing: they have seen it. Incoming: this user has (D-051). */
+    READ;
 
     /**
      * FR-UI-03: plain language, and never "sent" for something that is only
@@ -932,6 +984,7 @@ enum class DeliveryState {
             COLLECTED -> "Delivered"
             FAILED -> "Could not send"
             RECEIVED -> ""
+            READ -> "Read"
         }
 
     companion object {
@@ -941,6 +994,7 @@ enum class DeliveryState {
             1 -> DEPOSITED
             2 -> COLLECTED
             3 -> FAILED
+            5 -> READ
             else -> RECEIVED
         }
     }

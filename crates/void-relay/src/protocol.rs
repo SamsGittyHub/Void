@@ -93,6 +93,10 @@ pub enum FrameType {
     /// a delivery lost on the way back — a circuit that dies, a phone that
     /// sleeps mid-answer — is delivered again rather than lost for good.
     Collect = 14,
+    /// Client → relay: deposit, like `Deposit`, and wake the mailbox's phone
+    /// if it registered for pushes (D-052). The body is a wake kind byte
+    /// (`void_proto::push::WakeKind`) followed by the deposit.
+    DepositWake = 15,
 }
 
 impl FrameType {
@@ -116,6 +120,7 @@ impl FrameType {
             12 => FrameType::BlobChunk,
             13 => FrameType::BlobDelete,
             14 => FrameType::Collect,
+            15 => FrameType::DepositWake,
             _ => return Err(RelayError::Malformed),
         })
     }

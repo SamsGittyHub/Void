@@ -7,14 +7,19 @@ import SwiftUI
 
 @main
 struct VoidApp: App {
+    @UIApplicationDelegateAdaptor(PushAppDelegate.self) private var pushDelegate
     @StateObject private var appState = AppStateBox()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(Appearance.storageKey) private var appearance: Appearance = .system
+    @StateObject private var capture = ScreenCaptureWatcher()
 
     init() {
         // Before anything can be tapped: a notification that opened the app
         // is delivered to the delegate as it launches.
         Notifier.shared.install()
+        // D-052: a VoIP push that launched Void must find PushKit's delegate
+        // set before anything else, Face ID included.
+        PushCenter.shared.install()
     }
 
     var body: some Scene {
@@ -28,6 +33,13 @@ struct VoidApp: App {
                 // `.background` — is what keeps a message from sitting in
                 // that snapshot the instant the user swipes to another app.
                 .privacyCover(scenePhase != .active)
+                // D-051: no screenshots or recordings of Void. The window is
+                // moved into the layer iOS leaves out of captures, and while
+                // the screen is recorded or mirrored a cover goes on as well.
+                .overlay {
+                    if capture.isCaptured { ScreenCaptureCover() }
+                }
+                .background(ScreenShieldInstaller().frame(width: 0, height: 0))
         }
     }
 }
@@ -70,6 +82,18 @@ final class AppStateBox: ObservableObject {
 
     func unlock() {
         phase = .unlocking
+        // Launched in the background — by a push — Face ID cannot be asked
+        // for. Wait until the user opens Void.
+        if UIApplication.shared.applicationState == .background {
+            var observer: NSObjectProtocol?
+            observer = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                if let observer { NotificationCenter.default.removeObserver(observer) }
+                MainActor.assumeIsolated { self?.unlock() }
+            }
+            return
+        }
         // Opening an engine for the first time generates its identity, which
         // needs `CoreThread`'s stack, not a dispatch queue's.
         CoreThread.detach(name: "app.void.unlock", qos: .userInitiated) { [weak self] in
@@ -309,6 +333,7 @@ private struct CallContainer: View {
                         contactName: name(call.fingerprint),
                         fingerprint: call.fingerprint,
                         isVideo: call.video,
+                        isGroup: call.group,
                         isVerified: trust(call.fingerprint) == .verified,
                         onAnswer: { state.requestAnswer() },
                         onDecline: { state.hangUp() }

@@ -94,6 +94,20 @@ struct CallSession: Equatable {
     var video = false
     /// When the call connected, for the timer on the call screen.
     var connectedAt: Date?
+    /// A group call (D-053): this end hosts it, or was added to one.
+    var group = false
+    /// Everyone else on a group call but `fingerprint`: for the host, those
+    /// it added; for anyone else, who the host says is on.
+    var others: [CallParticipant] = []
+}
+
+/// Someone else on a group call.
+struct CallParticipant: Equatable, Identifiable {
+    let fingerprint: Data
+    var name: String
+    /// Their media is flowing; until then, they are being rung.
+    var connected: Bool
+    var id: Data { fingerprint }
 }
 
 /// Where a call is in its life.

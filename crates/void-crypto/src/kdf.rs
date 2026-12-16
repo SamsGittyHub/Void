@@ -55,6 +55,9 @@ pub const LABEL_INVITE_DROP: &[u8] = b"void/v1/invite/drop";
 pub const LABEL_QUEUE_EPOCH: &[u8] = b"void/v1/queue/epoch";
 /// One of this device's own cover mailboxes for one day (D-048).
 pub const LABEL_QUEUE_COVER: &[u8] = b"void/v1/queue/cover";
+/// A message's reference for receipts (D-051): a hash of its ratchet
+/// message, which both ends hold byte for byte.
+pub const LABEL_RECEIPT_REF: &[u8] = b"void/v1/receipt/ref";
 
 /// Every label defined above, for the uniqueness test and for documentation
 /// generation.
@@ -78,6 +81,7 @@ pub const ALL_LABELS: &[&[u8]] = &[
     LABEL_INVITE_DROP,
     LABEL_QUEUE_EPOCH,
     LABEL_QUEUE_COVER,
+    LABEL_RECEIPT_REF,
 ];
 
 /// Combine several input secrets into one key.

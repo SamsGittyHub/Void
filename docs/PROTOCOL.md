@@ -64,7 +64,7 @@ void/v1/identity/fingerprint    void/v1/store/database
 void/v1/store/row               void/v1/export/archive
 void/v1/queue/address           void/v1/queue/auth
 void/v1/push/wake-id            void/v1/invite/link
-void/v1/invite/drop
+void/v1/invite/drop             void/v1/receipt/ref
 ```
 
 ### 2.2 Hybrid combination
@@ -581,6 +581,7 @@ Frame = u8(type) || u8(0) || u16(0) || u32(body_len) || raw(body) || raw(padding
 | 12 BlobChunk | R→C | `raw(sealed_chunk : 2000)` |
 | 13 BlobDelete | C→R | `raw(token : 32)` |
 | 14 Collect | C→R | `queue_id \|\| challenge \|\| retrieval_public \|\| proof \|\| raw(ack : 32) [\|\| u8(1)]` |
+| 15 DepositWake | C→R | `u8(wake_kind) \|\| Deposit` (§10) |
 
 **Collect** (D-037) is Retrieve with an acknowledgement. The relay checks the
 challenge and proof exactly as for Retrieve; then, if `ack` equals
@@ -650,24 +651,51 @@ What it can still do is count: a cover mailbox receives several hundred
 deposits a day from one stream, a contact's far fewer (D-048 says what that
 leaves).
 
-## 10. Push wake
+## 10. Push wake (D-052)
+
+An iPhone suspends Void soon after it leaves the screen, so on iOS the relay
+wakes it through Apple's push service. Android does not use push: Void stays
+connected in a foreground service instead.
+
+**Registration** (frame 9, `WakeRegister`, answered with Ack or Refuse):
 
 ```
-wake_id = BLAKE3-keyed(wake_secret, "void/v1/push/wake-id" || u64(epoch))[0..16]
-epoch   = unix_seconds / 21600        // 6 hours
+PushRegistration = u8(version = 1) || u8(flags)
+                 || bytes16(alert_token) || bytes16(voip_token)
+                 || u8(n) || n × raw(queue_id : 16)          -- n ≤ 96
+flags            = 0x01 production APNs (else sandbox)
+                 | 0x02 replace: forget every queue this alert token had
 ```
 
-The relay's queue→wake mapping is dropped when the epoch changes, so it never
-becomes a durable device identifier. A push carries a wake identifier and
-nothing else — the `PushSender` trait has no parameter that could hold a sender,
-preview, or queue.
+A phone registers every queue it reads for the next `REGISTER_DAYS_AHEAD` (7)
+days — each contact's day mailboxes (§4.4), standbys, and its invitations'
+intro queues — as one *replace* frame followed by adding frames. It registers
+again whenever that set changes, and every 6 hours. A relay keeps a
+registration `REGISTRATION_TTL_SECONDS` (8 days) and forgets a token Apple
+reports as gone. A queue belongs to at most one token; the latest claim wins.
+Tokens are at most `MAX_TOKEN_LEN` (200) bytes; the alert token must not be
+empty, the VoIP token may be.
 
-Relays add up to 30 seconds of randomised delay before pushing (§9.3.1's
-mitigation).
+**Wake hints** (frame 15, `DepositWake`): a deposit worth telling the reader
+about goes as `u8(kind) || Deposit`, `kind` 1 for a message and 2 for a call
+offer; anything else — receipts, confirmations, profile pictures, call
+answers and ends, cover — goes as a plain `Deposit` and wakes nobody. The
+relay stores the deposit exactly as for frame 1. If its queue is registered,
+it pushes:
 
-**This does not solve §9.3.1.** Apple and Google still see that a device was
-pinged and when, because they operate the delivery network. Push is off by
-default and the UI says so.
+- a message: an alert reading "New message", after a random delay of up to
+  `MAX_MESSAGE_PUSH_DELAY_SECONDS` (5), collapsing earlier unread ones;
+- a call: a VoIP push at once, which the phone must turn into a ringing
+  CallKit call; with no VoIP token, an "Incoming call" alert.
+
+A push carries no sender, no text and no queue. The phone fetches and
+decrypts what arrived over Tor, as always.
+
+**What this costs.** The relay learns which queues belong to one phone for a
+week ahead, undoing for registered phones the unlinkability §4.4 otherwise
+gives, and which deposits are messages and calls rather than cover. Apple
+learns when the phone is woken. Push is on for every iPhone (the owner's
+decision, D-052); the app's notification settings say what it costs.
 
 ---
 
@@ -737,7 +765,26 @@ kind 4 = Group        body = GroupMessage (§13d)
 kind 5 = Confirm      body = empty
 kind 6 = Profile      body = u8(0)                    -- picture removed
                            | u8(1) || Attachment      -- the picture (§13c)
+kind 7 = Timer        body = u8(code)                 -- disappearing timer (D-047)
+kind 8 = Receipt      body = Receipt                  -- below (D-051)
 ```
+
+**Receipt** (D-051) says which of the receiver's messages reached their phone,
+or were on screen:
+
+```
+Receipt = u8(kind) || u8(n) || n × raw(ref : 16)      -- 1 ≤ n ≤ 32
+kind    = 1 delivered | 2 read
+ref     = BLAKE3("void/v1/receipt/ref" || ratchet_message)[0..16]
+```
+
+`ratchet_message` is the whole ratchet message that carried the text or
+attachment (after reassembly), which both ends hold byte for byte; nothing is
+added to the message to name it. A delivered receipt goes out when a message
+is collected; a read receipt when it is shown, and only when the reader's
+`read_receipts` setting is on — and a reader with it off does not show the
+contact's read receipts either. A group message gets no receipts. A client
+from before kind 8 drops a receipt, as for Confirm.
 
 **Confirm** (D-038) says "I have this session, and it is the one I send on."
 Whoever accepts a handshake sends one at once, so the side that scanned learns
@@ -789,8 +836,11 @@ CallSignal = u8(1) || raw(call_id : 16) || bytes16(onion_address)
            || u64(sent_at) || u8(flags)                 -- Offer
            = u8(2) || raw(call_id : 16) || u8(accepted) -- Answer
            = u8(3) || raw(call_id : 16) || u8(reason)   -- End
+           = u8(4) || raw(call_id : 16) || u8(n)
+             || n × (raw(fingerprint : 32) || bytes16(name))  -- Roster
 
-flags      = bit 0: video call; every other bit must be zero
+flags      = bit 0: video call | bit 1: group call (D-053);
+             every other bit must be zero
 reason     = 1 hung up | 2 declined | 3 missed | 4 failed | 5 busy
 ```
 
@@ -955,6 +1005,42 @@ sustained stream where messaging is one fixed-size record every
 `PAD_INTERVAL_MS` regardless of activity, which is a materially better
 correlation target. Any claim that a call exposes location would be false and is
 asserted against in `the_call_disclosure_says_what_is_true_and_not_what_is_not`.
+
+---
+
+### 13b.1 Group calls (D-053)
+
+A group call is a star: the person who placed it is the **host**, and everyone
+else has an ordinary one-to-one call with the host — its own offer, onion
+service, `call_id` and `media_secret`. Nobody on a group call connects to
+anyone but the host, and nobody learns another's onion address.
+
+- The host adds someone by sending them an offer with the group bit set, and
+  sets it on every leg it already has. Only the side that placed every call it
+  is on can add; a callee cannot.
+- **Caps.** `MAX_GROUP_VOICE` (8) people on a voice call and `MAX_GROUP_VIDEO`
+  (4) on a video call, the host included. An add beyond it is refused before
+  anything is sent.
+- **Roster.** Whenever someone joins or leaves, the host sends each connected
+  leg a `Roster` naming the *others* — fingerprint and the host's own name for
+  them, at most `MAX_ROSTER_NAME_LEN` (64) bytes, at most 7 entries. A client
+  shows its own name for a fingerprint it knows. A roster from anyone but the
+  host of the call it names is ignored.
+- **Audio.** The host decodes every leg, and for each leg encodes one stream:
+  its own microphone mixed with every other leg — never the listener's own
+  voice back. Frames keep the media framing of a two-person call, so a leg is
+  indistinguishable on the wire from a one-to-one call.
+- **Video** is speaker view. The host forwards to each leg the coded units of
+  whoever is loudest (or its own camera), switching a leg's source only at a
+  keyframe, and asks for one when it switches. Units are forwarded, not
+  re-encoded.
+- **Leaving.** When a leg ends, the others continue. When the host hangs up,
+  every leg ends. If the first person called leaves, the host carries on with
+  the rest.
+
+The host carries everyone's media and sees who is on the call, as each
+participant does through the roster. Media between the host and each leg is
+encrypted end to end as before; the host necessarily hears and sees all of it.
 
 ---
 

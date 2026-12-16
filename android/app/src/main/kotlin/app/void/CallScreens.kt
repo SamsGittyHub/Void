@@ -12,6 +12,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -160,17 +162,29 @@ data class CallSession(
     val video: Boolean = false,
     /** When the call connected, in milliseconds, for the timer on the call screen. */
     val connectedAtMs: Long? = null,
+    /** A group call (D-053): this end hosts it, or was added to one. */
+    val group: Boolean = false,
+    /** Everyone else on a group call but [fingerprint]: for the host, those it added; otherwise who the host says. */
+    val others: List<CallParticipant> = emptyList(),
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is CallSession) return false
         return fingerprint.contentEquals(other.fingerprint) && callId.contentEquals(other.callId) &&
             role == other.role && phase == other.phase && video == other.video &&
-            connectedAtMs == other.connectedAtMs
+            connectedAtMs == other.connectedAtMs && group == other.group && others == other.others
     }
 
     override fun hashCode(): Int = (fingerprint.contentHashCode() * 31 + callId.contentHashCode()) * 31 + phase.ordinal
 }
+
+/** Someone else on a group call (D-053). */
+data class CallParticipant(
+    val key: String,
+    val name: String,
+    /** Their media is flowing; until then, they are being rung. */
+    val connected: Boolean,
+)
 
 private fun hasPermission(context: android.content.Context, permission: String) =
     ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
@@ -219,6 +233,7 @@ fun CallContainer(state: AppState) {
                     contactName = callName(state, call.fingerprint),
                     fingerprint = call.fingerprint,
                     isVideo = call.video,
+                    isGroup = call.group,
                     isVerified = state.conversation(call.fingerprint.toHex())?.trust == TrustState.VERIFIED,
                     onAnswer = { state.requestAnswer() },
                     onDecline = { state.hangUp() },
@@ -336,6 +351,7 @@ fun CallScreen(state: AppState, call: CallSession, contactName: String) {
 
         Column(Modifier.fillMaxSize().systemBarsPadding()) {
             CallTopBar(state, call, onDetails = { showingDetails = true })
+            if (call.group) GroupParticipants(call, contactName, Modifier.align(Alignment.CenterHorizontally))
             Spacer(Modifier.weight(1f))
             if (active) {
                 // Not an apology — an instruction. Users who know about the
@@ -396,6 +412,10 @@ fun CallScreen(state: AppState, call: CallSession, contactName: String) {
 
     if (showingDetails) {
         CallDetailsSheet(state, call, onDismiss = { showingDetails = false })
+    }
+
+    if (state.showingAddToCall) {
+        AddToCallSheet(state, onDismiss = { state.showingAddToCall = false })
     }
 
     // D-041: turning the camera on in a voice call costs what a video call
@@ -523,7 +543,7 @@ private fun CallControls(
 ) {
     val active = call.phase == CallPhase.ACTIVE
     // With the camera's two controls there are five; at full size they overflow a phone.
-    val crowded = active && offersCamera
+    val crowded = active && (offersCamera || state.canAddToCall)
     val size: Dp = if (crowded) 54.dp else 64.dp
     Row(
         modifier = modifier
@@ -570,6 +590,15 @@ private fun CallControls(
                     diameter = size,
                     enabled = state.isCameraOn,
                     modifier = Modifier.testTag("flipCameraButton"),
+                )
+            }
+            if (state.canAddToCall) {
+                CallControl(
+                    icon = Icons.Filled.PersonAdd,
+                    label = "Add",
+                    onClick = { state.showingAddToCall = true },
+                    diameter = size,
+                    modifier = Modifier.testTag("addToCallButton"),
                 )
             }
         }
@@ -895,6 +924,7 @@ fun IncomingCallScreen(
     contactName: String,
     fingerprint: ByteArray,
     isVideo: Boolean,
+    isGroup: Boolean = false,
     isVerified: Boolean,
     onAnswer: () -> Unit,
     onDecline: () -> Unit,
@@ -928,13 +958,13 @@ fun IncomingCallScreen(
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(
-                        if (isVideo) Icons.Filled.Videocam else Icons.Filled.Call,
+                        if (isGroup) Icons.Filled.Groups else if (isVideo) Icons.Filled.Videocam else Icons.Filled.Call,
                         contentDescription = null,
                         tint = Color.White.copy(alpha = 0.75f),
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        if (isVideo) "Void video call" else "Void call",
+                        (if (isGroup) "Void group " else "Void ") + (if (isVideo) "video call" else "call"),
                         color = Color.White.copy(alpha = 0.75f),
                         fontWeight = FontWeight.Medium,
                     )
@@ -1079,6 +1109,86 @@ fun CallDisclosureScreen(
                     Text("Not now", color = Color.White.copy(alpha = 0.85f), fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                 }
             }
+        }
+    }
+}
+
+/** Who else is on a group call (D-053), under the top bar. */
+@Composable
+private fun GroupParticipants(call: CallSession, contactName: String, modifier: Modifier = Modifier) {
+    val first = if (call.role == CallRole.CALLEE) "$contactName (hosting)" else contactName
+    val names = listOf(first) + call.others.map { if (it.connected) it.name else "${it.name} (ringing)" }
+    Column(
+        modifier = modifier
+            .padding(top = 10.dp, start = 24.dp, end = 24.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.12f))
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .testTag("callParticipants"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            "Group call · ${names.size + 1} people",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White.copy(alpha = 0.9f),
+        )
+        Text(
+            names.joinToString(", "),
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.White.copy(alpha = 0.9f),
+            textAlign = TextAlign.Center,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Pick someone to add to the call this end hosts (D-053). The host carries
+ * everyone's media, so it says how many more the call can take.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AddToCallSheet(state: AppState, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
+            Text(
+                "Add to call",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+            )
+            val people = state.addableToCall
+            if (people.isEmpty()) {
+                Text(
+                    "Everyone you could add is already on the call.",
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
+                )
+            }
+            people.forEach { person ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { state.addToCall(person.id) }
+                        .padding(horizontal = 24.dp, vertical = 10.dp)
+                        .testTag("addToCall-${person.displayName}"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Avatar(name = person.displayName, fingerprint = person.id, size = 36.dp)
+                    Text(person.displayName)
+                }
+            }
+            val video = if (state.activeCall?.video == true) " and video" else ""
+            Text(
+                "Room for ${state.callRoom} more. Everyone's audio$video goes through your phone, so you carry " +
+                    "the call: if you hang up, it ends for everyone. Each person you add sees the others' names " +
+                    "as you have them.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
+            )
         }
     }
 }

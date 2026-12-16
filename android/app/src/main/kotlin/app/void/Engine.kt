@@ -279,6 +279,15 @@ class Engine private constructor(private var handle: Long) {
 
     fun setRetention(policy: RetentionPolicy, now: Long) = check(VoidCore.setRetention(handle, policy.code, now))
 
+    // --- receipts (D-051) -------------------------------------------------------------
+
+    fun markRead(fingerprint: ByteArray): Int = VoidCore.markRead(handle, fingerprint)
+
+    val readReceipts: Boolean
+        get() = VoidCore.readReceipts(handle)
+
+    fun setReadReceipts(on: Boolean) = check(VoidCore.setReadReceipts(handle, on))
+
     fun setDisappearingTimer(timer: DisappearingTimer, fingerprint: ByteArray, now: Long) =
         check(VoidCore.setDisappearingTimer(handle, fingerprint, timer.code, now))
 
@@ -414,6 +423,21 @@ class Engine private constructor(private var handle: Long) {
         }
         return CallCredentials(callId, secret, onionAddress, port, video)
     }
+
+    /**
+     * Add a contact to the call this engine hosts (D-053), given an onion
+     * service published for their leg. Throws `TOO_LARGE` when the call is full.
+     */
+    fun addToCall(fingerprint: ByteArray, onionAddress: String, port: Int, now: Long): CallCredentials {
+        val callId = ByteArray(16)
+        val secret = ByteArray(32)
+        val code = VoidCore.engineAddToCall(handle, fingerprint, onionAddress, port, now, callId, secret)
+        if (code != 0) throw VoidException(VoidStatus.from(code))
+        return CallCredentials(callId, secret, onionAddress, port, false)
+    }
+
+    /** How many more people the call this engine hosts can take. */
+    val callRoom: Int get() = VoidCore.engineCallRoom(handle)
 
     /** Answer an incoming call, returning what the media connection needs. */
     fun answerCall(fingerprint: ByteArray): CallCredentials {

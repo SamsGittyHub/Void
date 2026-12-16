@@ -55,12 +55,21 @@ enum CallEndReason: UInt32 {
 
 /// What the engine reported about a call.
 enum CallEvent: Equatable {
-    case incoming(fingerprint: Data, callId: Data, address: String, port: UInt16, video: Bool)
+    case incoming(fingerprint: Data, callId: Data, address: String, port: UInt16, video: Bool, group: Bool)
     case answered(fingerprint: Data, callId: Data)
     case ended(fingerprint: Data, callId: Data, reason: CallEndReason)
     /// A call that never rang here: it arrived too late to be live, or this
     /// device was already on a call. Worth showing in the conversation.
     case missed(fingerprint: Data, callId: Data)
+    /// Who else is on the group call `fingerprint` hosts (D-053): their
+    /// fingerprints and the host's names for them.
+    case roster(fingerprint: Data, callId: Data, members: [CallMember])
+}
+
+/// Someone else on a group call, as its host named them.
+struct CallMember: Equatable {
+    let fingerprint: Data
+    let name: String
 }
 
 /// What one receive produced. Mirrors `VoidMediaRecv`.
@@ -341,6 +350,30 @@ extension VoidCore {
         return (Data(callId), Data(secret))
     }
 
+    /// Add a contact to the call this engine hosts (D-053), given an onion
+    /// service published for their leg. Throws `.tooLarge` when the call is
+    /// full.
+    func addToCall(_ fingerprint: Data, address: String, port: UInt16, now: UInt64)
+        throws -> (callId: Data, mediaSecret: Data)
+    {
+        var callId = [UInt8](repeating: 0, count: 16)
+        var secret = [UInt8](repeating: 0, count: 32)
+        defer {
+            for i in secret.indices { secret[i] = 0 }
+        }
+        let status = fingerprint.withUnsafeBytes { fp in
+            address.withCString { addr in
+                void_engine_add_to_call(
+                    handle, fp.bindMemory(to: UInt8.self).baseAddress, addr, port, now, &callId, &secret)
+            }
+        }
+        guard status == statusOk else { throw VoidError(status) }
+        return (Data(callId), Data(secret))
+    }
+
+    /// How many more people the call this engine hosts can take.
+    var callRoom: Int { Int(void_engine_call_room(handle)) }
+
     /// Answer an incoming call, returning what the media connection needs.
     func answerCall(from fingerprint: Data) throws -> (
         callId: Data, mediaSecret: Data, address: String, port: UInt16, video: Bool
@@ -402,16 +435,17 @@ extension VoidCore {
                 let callId = reader.data(16),
                 let reason = reader.u8(),
                 let addressLength = reader.u32(),
-                let address = reader.string(Int(addressLength)),
+                let addressBytes = reader.data(Int(addressLength)),
                 let port = reader.u16(),
                 let flags = reader.u8()
             else { break }
+            let address = String(decoding: addressBytes, as: UTF8.self)
             switch kind {
             case 1:
                 events.append(
                     .incoming(
                         fingerprint: fingerprint, callId: callId, address: address, port: port,
-                        video: flags & 1 != 0))
+                        video: flags & 1 != 0, group: flags & 2 != 0))
             case 2:
                 events.append(.answered(fingerprint: fingerprint, callId: callId))
             case 3:
@@ -423,6 +457,18 @@ extension VoidCore {
                     ))
             case 4:
                 events.append(.missed(fingerprint: fingerprint, callId: callId))
+            case 5:
+                var roster = ByteReader([UInt8](addressBytes))
+                var members: [CallMember] = []
+                if let count = roster.u8() {
+                    for _ in 0..<count {
+                        guard let fp = roster.data(32), let length = roster.u8(),
+                            let name = roster.data(Int(length))
+                        else { break }
+                        members.append(CallMember(fingerprint: fp, name: String(decoding: name, as: UTF8.self)))
+                    }
+                }
+                events.append(.roster(fingerprint: fingerprint, callId: callId, members: members))
             default:
                 return events
             }

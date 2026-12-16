@@ -10,7 +10,7 @@ import XCTest
 final class QRCodeUITests: XCTestCase {
     func testCreatingAnInvitationShowsItsCode() {
         let app = XCUIApplication()
-        app.launchArguments += ["-uiTestsSkipOnboarding"]
+        app.launchArguments += ["-uiTestsSkipOnboarding", "-uiTestsAllowScreenshots"]
         app.launch()
 
         // Launch unlocks the key and opens the database before anything shows.

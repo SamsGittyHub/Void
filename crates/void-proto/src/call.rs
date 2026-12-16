@@ -305,6 +305,10 @@ pub struct CallOffer {
     pub sent_at: u64,
     /// Whether this is a video call, and so which [`MediaMode`] both ends use.
     pub video: bool,
+    /// Whether this is one leg of a group call (D-053): the caller is its
+    /// host, carrying everyone's media, and will say who else is on it with
+    /// [`CallSignal::Roster`].
+    pub group: bool,
 }
 
 impl Drop for CallOffer {
@@ -340,6 +344,7 @@ impl CallOffer {
             media_secret: rand::bytes32().map_err(|_| ProtoError::Crypto)?,
             sent_at: now,
             video,
+            group: false,
         })
     }
 
@@ -352,6 +357,39 @@ impl CallOffer {
 
 /// Bit 0 of an offer's flags byte: a video call.
 const OFFER_VIDEO: u8 = 0x01;
+/// Bit 1: one leg of a group call (D-053).
+const OFFER_GROUP: u8 = 0x02;
+
+/// The most people on a group voice call, its host included (D-053). The host
+/// decodes, mixes and encodes everyone's audio on a phone, over Tor: past
+/// this, neither its processor nor its circuit keeps up.
+pub const MAX_GROUP_VOICE: usize = 8;
+
+/// The most people on a group video call, its host included. Each leg is a
+/// 224 kbit/s video lane through the host's one circuit.
+pub const MAX_GROUP_VIDEO: usize = 4;
+
+/// The longest name a roster carries for one person, in bytes.
+pub const MAX_ROSTER_NAME_LEN: usize = 64;
+
+/// One other person on a group call, as its host knows them.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RosterEntry {
+    /// Their identity fingerprint: a receiver who has them as a contact shows
+    /// its own name for them.
+    pub fingerprint: [u8; 32],
+    /// The host's name for them, for a receiver who does not.
+    pub name: String,
+}
+
+/// Who else is on a group call, from its host, whenever that changes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CallRoster {
+    /// The receiver's leg of the call.
+    pub call_id: CallId,
+    /// Everyone else on it but the host, who is the sender.
+    pub members: Vec<RosterEntry>,
+}
 
 /// The answer to an offer.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -382,6 +420,8 @@ pub enum CallSignal {
     Answer(CallAnswer),
     /// Over.
     End(CallEnd),
+    /// Who else is on a group call (D-053).
+    Roster(CallRoster),
 }
 
 impl CallSignal {
@@ -392,6 +432,7 @@ impl CallSignal {
             CallSignal::Offer(o) => o.call_id,
             CallSignal::Answer(a) => a.call_id,
             CallSignal::End(e) => e.call_id,
+            CallSignal::Roster(r) => r.call_id,
         }
     }
 
@@ -407,13 +448,22 @@ impl CallSignal {
                     .u16(o.port)
                     .raw(&o.media_secret)
                     .u64(o.sent_at)
-                    .u8(if o.video { OFFER_VIDEO } else { 0 });
+                    .u8(if o.video { OFFER_VIDEO } else { 0 }
+                        | if o.group { OFFER_GROUP } else { 0 });
             }
             CallSignal::Answer(a) => {
                 w.u8(2).raw(&a.call_id).u8(a.accepted as u8);
             }
             CallSignal::End(e) => {
                 w.u8(3).raw(&e.call_id).u8(e.reason.to_byte());
+            }
+            CallSignal::Roster(r) => {
+                let members = &r.members[..r.members.len().min(MAX_GROUP_VOICE - 1)];
+                w.u8(4).raw(&r.call_id).u8(members.len() as u8);
+                for m in members {
+                    let name = truncate_name(&m.name);
+                    w.raw(&m.fingerprint).bytes16(name.as_bytes());
+                }
             }
         }
         w.finish()
@@ -436,7 +486,7 @@ impl CallSignal {
                 let media_secret = r.array::<32>()?;
                 let sent_at = r.u64()?;
                 let flags = r.u8()?;
-                if flags & !OFFER_VIDEO != 0 {
+                if flags & !(OFFER_VIDEO | OFFER_GROUP) != 0 {
                     return Err(ProtoError::Malformed);
                 }
                 CallSignal::Offer(CallOffer {
@@ -446,6 +496,7 @@ impl CallSignal {
                     media_secret,
                     sent_at,
                     video: flags & OFFER_VIDEO != 0,
+                    group: flags & OFFER_GROUP != 0,
                 })
             }
             2 => CallSignal::Answer(CallAnswer {
@@ -460,11 +511,44 @@ impl CallSignal {
                 call_id: r.array::<16>()?,
                 reason: EndReason::from_byte(r.u8()?)?,
             }),
+            4 => {
+                let call_id = r.array::<16>()?;
+                let n = usize::from(r.u8()?);
+                if n >= MAX_GROUP_VOICE {
+                    return Err(ProtoError::Malformed);
+                }
+                let mut members = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let fingerprint = r.array::<32>()?;
+                    let name = r.bytes16()?;
+                    if name.len() > MAX_ROSTER_NAME_LEN {
+                        return Err(ProtoError::Malformed);
+                    }
+                    let name = core::str::from_utf8(name).map_err(|_| ProtoError::Malformed)?;
+                    members.push(RosterEntry {
+                        fingerprint,
+                        name: String::from(name),
+                    });
+                }
+                CallSignal::Roster(CallRoster { call_id, members })
+            }
             _ => return Err(ProtoError::Malformed),
         };
         r.finish()?;
         Ok(signal)
     }
+}
+
+/// A name cut to [`MAX_ROSTER_NAME_LEN`] bytes on a character boundary.
+fn truncate_name(name: &str) -> &str {
+    if name.len() <= MAX_ROSTER_NAME_LEN {
+        return name;
+    }
+    let mut end = MAX_ROSTER_NAME_LEN;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
 }
 
 /// The two directional keys for one call's media.
@@ -821,6 +905,49 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_group_offer_and_its_roster_roundtrip() {
+        let mut o = offer();
+        o.group = true;
+        o.video = true;
+        let decoded = CallSignal::decode(&CallSignal::Offer(o.clone()).encode()).unwrap();
+        assert_eq!(decoded, CallSignal::Offer(o.clone()));
+        let roster = CallSignal::Roster(CallRoster {
+            call_id: o.call_id,
+            members: vec![
+                RosterEntry {
+                    fingerprint: [1; 32],
+                    name: "Ada".into(),
+                },
+                RosterEntry {
+                    fingerprint: [2; 32],
+                    name: String::new(),
+                },
+            ],
+        });
+        assert_eq!(CallSignal::decode(&roster.encode()).unwrap(), roster);
+        // A long name is cut, on a character boundary.
+        let long = CallSignal::Roster(CallRoster {
+            call_id: o.call_id,
+            members: vec![RosterEntry {
+                fingerprint: [3; 32],
+                name: "é".repeat(40),
+            }],
+        });
+        let CallSignal::Roster(cut) = CallSignal::decode(&long.encode()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(cut.members[0].name, "é".repeat(32));
+        // More members than a call can hold is malformed.
+        let mut bytes = roster.encode();
+        bytes[17] = MAX_GROUP_VOICE as u8;
+        assert!(CallSignal::decode(&bytes).is_err());
+        // An unknown offer flag still is.
+        let mut bytes = CallSignal::Offer(o).encode();
+        *bytes.last_mut().unwrap() |= 0x04;
+        assert!(CallSignal::decode(&bytes).is_err());
     }
 
     #[test]

@@ -16,12 +16,16 @@ use std::sync::{Arc, Mutex};
 
 use void_crypto::{rand, Zeroize};
 use void_proto::attachment::{Attachment, BlobId};
-use void_proto::call::{CallAnswer, CallEnd, CallOffer, CallSignal, EndReason, Role};
+use void_proto::call::{
+    CallAnswer, CallEnd, CallOffer, CallRoster, CallSignal, EndReason, Role, RosterEntry,
+    MAX_GROUP_VIDEO, MAX_GROUP_VOICE,
+};
 use void_proto::content::Content;
 use void_proto::envelope::{self, Deposit};
 use void_proto::handshake::{self, Established, InitialMessage, PrekeyBundle, PrekeySecrets};
 use void_proto::identity::{Identity, IdentityPublic, IdentitySeeds};
 use void_proto::invite::{self, Invite, InviteBody, ShortInvite};
+use void_proto::push::WakeKind;
 use void_proto::queue::{DepositKey, QueueId, QueueSecret, DEFAULT_TTL_SECONDS};
 use void_proto::ratchet::{Message as RatchetMessage, Ratchet};
 use void_proto::record::{self, Reassembler, Record, RecordKind, RECORD_SIZE};
@@ -45,6 +49,11 @@ mod profile;
 
 #[path = "engine_manage.rs"]
 mod manage;
+
+#[path = "engine_push.rs"]
+mod push;
+#[path = "engine_receipts.rs"]
+mod receipts;
 pub use manage::{BlockedContact, PIN_PARAMS};
 
 #[path = "engine_lanes.rs"]
@@ -152,6 +161,10 @@ pub struct OutboxItem {
     /// message fragments and are never written to disk: a call does not
     /// survive a restart, so neither does its ringing.
     signal: bool,
+    /// Whether the relay should wake the reader's phone when this lands
+    /// (D-052). Set on a message's last fragment only, so a long message
+    /// pushes once, when it can be read.
+    wake: Option<WakeKind>,
 }
 
 /// Bookkeeping for an attached store: which record id backs which in-memory
@@ -356,6 +369,10 @@ fn encode_outbox_item(item: &OutboxItem) -> Vec<u8> {
         .u32(item.attempts)
         .bytes32(&item.deposit.encode())
         .u64(item.stored_message_id.unwrap_or(0));
+    // D-052, trailing so items written before it still decode.
+    if let Some(kind) = item.wake {
+        w.u8(kind.to_byte());
+    }
     w.finish()
 }
 
@@ -367,6 +384,14 @@ fn decode_outbox_item(bytes: &[u8]) -> ClientResult<OutboxItem> {
     let deposit = Deposit::decode(r.bytes32_max(4096).map_err(|_| ClientError::Storage)?)
         .map_err(|_| ClientError::Storage)?;
     let stored_message_id = r.u64().map_err(|_| ClientError::Storage)?;
+    let wake = if r.remaining() > 0 {
+        Some(
+            WakeKind::from_byte(r.u8().map_err(|_| ClientError::Storage)?)
+                .map_err(|_| ClientError::Storage)?,
+        )
+    } else {
+        None
+    };
     r.finish().map_err(|_| ClientError::Storage)?;
     Ok(OutboxItem {
         contact_fingerprint,
@@ -376,6 +401,7 @@ fn decode_outbox_item(bytes: &[u8]) -> ClientResult<OutboxItem> {
         persisted_id: None,
         stored_message_id: (stored_message_id != 0).then_some(stored_message_id),
         signal: false,
+        wake,
     })
 }
 
@@ -798,6 +824,12 @@ pub struct Engine {
     last_sweep: u64,
     /// Whether a lane collected a record this tick (cover aside).
     collected_this_tick: bool,
+    /// Messages received but not yet acknowledged with a delivery receipt
+    /// (D-051), by contact. Sent as one receipt per contact on the next
+    /// tick, so a burst of messages costs one record back, not one each.
+    pending_delivered: BTreeMap<[u8; 32], Vec<void_proto::receipt::MessageRef>>,
+    /// This phone's push tokens, if the platform gave any (D-052).
+    push: Option<push::PushState>,
 }
 
 #[derive(Default)]
@@ -881,6 +913,8 @@ impl Engine {
             covers_emptied: BTreeSet::new(),
             last_sweep: 0,
             collected_this_tick: false,
+            pending_delivered: BTreeMap::new(),
+            push: None,
         })
     }
 
@@ -1645,6 +1679,7 @@ impl Engine {
                 message_id,
                 None,
                 false,
+                None,
             )
         });
         if let Err(e) = uploaded {
@@ -2106,7 +2141,7 @@ impl Engine {
         let stored = if first_message.is_empty() {
             None
         } else {
-            self.store_outgoing_message(fingerprint, first_message, now, message_id, None)
+            self.store_outgoing_message(fingerprint, first_message, now, message_id, None, None)
         };
         self.enqueue(
             fingerprint,
@@ -2115,6 +2150,7 @@ impl Engine {
             message_id,
             stored,
             false,
+            Some(WakeKind::Message),
         )?;
         Ok(fingerprint)
     }
@@ -2347,6 +2383,7 @@ impl Engine {
             message_id,
             None,
             false,
+            None,
         )
     }
 
@@ -2411,7 +2448,7 @@ impl Engine {
         // An empty first message is how someone connects without saying
         // anything yet. It is not a message, so it is neither stored nor shown.
         if !text.is_empty() {
-            self.store_incoming_message(fingerprint, &text, now, None);
+            self.store_incoming_message(fingerprint, &text, now, None, None);
         }
         // Tell them it arrived: until this does, the person who scanned only
         // knows their half was sent (D-038).
@@ -2519,7 +2556,9 @@ impl Engine {
         self.persist_session(*fingerprint)?;
 
         let message_id = new_message_id()?;
-        let stored = self.store_outgoing_message(*fingerprint, text, now, message_id, None);
+        let peer_ref = Some(void_proto::receipt::message_ref(&payload));
+        let stored =
+            self.store_outgoing_message(*fingerprint, text, now, message_id, None, peer_ref);
         self.enqueue(
             *fingerprint,
             &deposit_key,
@@ -2527,6 +2566,7 @@ impl Engine {
             message_id,
             stored,
             false,
+            Some(WakeKind::Message),
         )?;
         Ok(message_id)
     }
@@ -2572,8 +2612,15 @@ impl Engine {
 
         let message_id = new_message_id()?;
         let caption = attachment.caption.clone();
-        let stored =
-            self.store_outgoing_message(*fingerprint, &caption, now, message_id, Some(attachment));
+        let peer_ref = Some(void_proto::receipt::message_ref(&payload));
+        let stored = self.store_outgoing_message(
+            *fingerprint,
+            &caption,
+            now,
+            message_id,
+            Some(attachment),
+            peer_ref,
+        );
         self.enqueue(
             *fingerprint,
             &deposit_key,
@@ -2581,6 +2628,7 @@ impl Engine {
             message_id,
             stored,
             false,
+            Some(WakeKind::Message),
         )?;
         Ok(message_id)
     }
@@ -2592,6 +2640,7 @@ impl Engine {
     /// not stored in the message history, because a ringing phone is not a
     /// thing the user said.
     fn send_signal(&mut self, fingerprint: &[u8; 32], signal: CallSignal) -> ClientResult<u64> {
+        let rings = matches!(signal, CallSignal::Offer(_));
         let clock = self.clock;
         let session = self
             .sessions
@@ -2609,7 +2658,18 @@ impl Engine {
         let deposit_key = send_key(&session.established, clock);
         self.persist_session(*fingerprint)?;
         let message_id = new_message_id()?;
-        self.enqueue(*fingerprint, &deposit_key, &payload, message_id, None, true)?;
+        // An offer rings the other phone; the rest of a call's signalling
+        // needs no push, as both sides are awake for it.
+        let wake = rings.then_some(WakeKind::Call);
+        self.enqueue(
+            *fingerprint,
+            &deposit_key,
+            &payload,
+            message_id,
+            None,
+            true,
+            wake,
+        )?;
         Ok(message_id)
     }
 
@@ -2649,10 +2709,132 @@ impl Engine {
             video,
             answered: false,
             started_at: now,
+            group: false,
         };
         self.send_signal(fingerprint, CallSignal::Offer(offer))?;
         self.calls.insert(*fingerprint, active.clone());
         Ok(active)
+    }
+
+    /// Add someone to the call this engine placed, making it a group call
+    /// (D-053), given another onion service the platform has published for
+    /// their leg. Only the one who placed the call can: the host carries
+    /// everyone's media, so it is the hub every leg runs to.
+    ///
+    /// Up to [`MAX_GROUP_VOICE`] people on a voice call, [`MAX_GROUP_VIDEO`]
+    /// on a video call, the host included. `CallFull` past that; `NoSuchCall`
+    /// if this engine is not hosting a call; `CallInProgress` if they are on
+    /// it already.
+    pub fn add_to_call(
+        &mut self,
+        fingerprint: &[u8; 32],
+        onion_address: &str,
+        port: u16,
+        now: u64,
+    ) -> ClientResult<ActiveCall> {
+        if self.calls.is_empty() || self.calls.values().any(|c| c.role != Role::Caller) {
+            return Err(ClientError::NoSuchCall);
+        }
+        if self.calls.contains_key(fingerprint) {
+            return Err(ClientError::CallInProgress);
+        }
+        if self.is_group(fingerprint) || !self.sessions.contains_key(fingerprint) {
+            return Err(ClientError::NoSuchContact);
+        }
+        let video = self.calls.values().any(|c| c.video);
+        let cap = if video {
+            MAX_GROUP_VIDEO
+        } else {
+            MAX_GROUP_VOICE
+        };
+        // The host is one of the cap; every leg is another.
+        if self.calls.len() + 1 >= cap {
+            return Err(ClientError::CallFull);
+        }
+        let mut offer =
+            CallOffer::new(onion_address, port, now, video).map_err(|_| ClientError::Protocol)?;
+        offer.group = true;
+        let active = ActiveCall {
+            call_id: offer.call_id,
+            media_secret: offer.media_secret,
+            role: Role::Caller,
+            peer: *fingerprint,
+            onion_address: String::from(onion_address),
+            port,
+            video,
+            answered: false,
+            started_at: now,
+            group: true,
+        };
+        self.send_signal(fingerprint, CallSignal::Offer(offer))?;
+        for call in self.calls.values_mut() {
+            call.group = true;
+        }
+        self.calls.insert(*fingerprint, active.clone());
+        Ok(active)
+    }
+
+    /// How many more people this engine's call can take, its host included in
+    /// the cap: 0 when it is not hosting one or it is full.
+    #[must_use]
+    pub fn call_room(&self) -> usize {
+        if self.calls.is_empty() || self.calls.values().any(|c| c.role != Role::Caller) {
+            return 0;
+        }
+        let video = self.calls.values().any(|c| c.video);
+        let cap = if video {
+            MAX_GROUP_VIDEO
+        } else {
+            MAX_GROUP_VOICE
+        };
+        cap.saturating_sub(self.calls.len() + 1)
+    }
+
+    /// Tell everyone answered on a group call this engine hosts who else is
+    /// on it. Each is told the others, not themselves; names are this
+    /// device's for them.
+    fn send_rosters(&mut self) {
+        if !self
+            .calls
+            .values()
+            .any(|c| c.group && c.role == Role::Caller)
+        {
+            return;
+        }
+        let on: Vec<([u8; 32], [u8; 16])> = self
+            .calls
+            .values()
+            .filter(|c| c.answered && c.role == Role::Caller)
+            .map(|c| (c.peer, c.call_id))
+            .collect();
+        let names: Vec<([u8; 32], String)> = on
+            .iter()
+            .map(|(fp, _)| {
+                let name = self
+                    .sessions
+                    .get(fp)
+                    .map(|s| s.contact.local_name.clone())
+                    .unwrap_or_default();
+                (*fp, name)
+            })
+            .collect();
+        for (fp, call_id) in &on {
+            let members = names
+                .iter()
+                .filter(|(other, _)| other != fp)
+                .map(|(other, name)| RosterEntry {
+                    fingerprint: *other,
+                    name: name.clone(),
+                })
+                .collect();
+            let _ = self.send_signal(
+                fp,
+                CallSignal::Roster(CallRoster {
+                    call_id: *call_id,
+                    members,
+                }),
+            );
+        }
     }
 
     /// Answer a call this engine reported as incoming.
@@ -2690,14 +2872,19 @@ impl Engine {
         let Some(call) = self.calls.remove(fingerprint) else {
             return Err(ClientError::NoSuchCall);
         };
-        self.send_signal(
-            fingerprint,
-            CallSignal::End(CallEnd {
-                call_id: call.call_id,
-                reason,
-            }),
-        )
-        .map(|_| ())
+        let sent = self
+            .send_signal(
+                fingerprint,
+                CallSignal::End(CallEnd {
+                    call_id: call.call_id,
+                    reason,
+                }),
+            )
+            .map(|_| ());
+        if call.group && call.answered {
+            self.send_rosters();
+        }
+        sent
     }
 
     /// The call in progress with this contact, if any.
@@ -2714,7 +2901,11 @@ impl Engine {
     pub fn mark_call_connected(&mut self, fingerprint: &[u8; 32]) -> bool {
         match self.calls.get_mut(fingerprint) {
             Some(call) => {
+                let newly = !call.answered;
                 call.answered = true;
+                if newly && call.group {
+                    self.send_rosters();
+                }
                 true
             }
             None => false,
@@ -2775,8 +2966,10 @@ impl Engine {
         message_id: u64,
         stored_message_id: Option<u64>,
         signal: bool,
+        wake: Option<WakeKind>,
     ) -> ClientResult<()> {
         let records = record::fragment(message_id, payload).map_err(|_| ClientError::Protocol)?;
+        let last = records.len().saturating_sub(1);
         // A call signal goes ahead of every queued message fragment, behind any
         // signal already waiting. Still one record per slot — this changes
         // which record fills the next slot, never when a slot happens — but a
@@ -2789,7 +2982,7 @@ impl Engine {
         } else {
             self.outbox.len()
         };
-        for (position, rec) in (start..).zip(&records) {
+        for (n, (position, rec)) in (start..).zip(&records).enumerate() {
             let deposit = envelope::seal(deposit_key, rec).map_err(|_| ClientError::Protocol)?;
             let mut item = OutboxItem {
                 contact_fingerprint: fingerprint,
@@ -2799,6 +2992,7 @@ impl Engine {
                 persisted_id: None,
                 stored_message_id,
                 signal,
+                wake: if n == last { wake } else { None },
             };
             if !signal {
                 if let Some(persisted) = &mut self.persisted {
@@ -2827,11 +3021,13 @@ impl Engine {
         now: u64,
         message_id: u64,
         attachment: Option<Attachment>,
+        peer_ref: Option<void_proto::receipt::MessageRef>,
     ) -> Option<u64> {
         self.persisted.as_ref()?;
         let expiry = self.message_expiry(&fingerprint, now);
         let mut msg = self.stored_message(fingerprint, text, Direction::Outgoing, now);
         msg.attachment = attachment;
+        msg.peer_ref = peer_ref;
         let mut payload = msg.encode();
         let inserted = self
             .persisted
@@ -2853,6 +3049,7 @@ impl Engine {
         text: &str,
         now: u64,
         attachment: Option<Attachment>,
+        peer_ref: Option<void_proto::receipt::MessageRef>,
     ) {
         if self.persisted.is_none() {
             return;
@@ -2860,6 +3057,7 @@ impl Engine {
         let expiry = self.message_expiry(&fingerprint, now);
         let mut msg = self.stored_message(fingerprint, text, Direction::Incoming, now);
         msg.attachment = attachment;
+        msg.peer_ref = peer_ref;
         let mut payload = msg.encode();
         let persisted = self.persisted.as_mut().expect("checked above");
         let _ = persisted.store.insert(Kind::Message, expiry, &payload);
@@ -2944,6 +3142,8 @@ impl Engine {
         self.collected_this_tick = false;
         let (received, lane_error) = self.run_lanes(now_ms);
         self.flush_inbox();
+        self.send_delivered_receipts();
+        self.register_push_if_due(now);
         if lane_error.is_some() && received.is_empty() {
             return Ok(TickOutcome::Offline);
         }
@@ -2973,7 +3173,15 @@ impl Engine {
                 let Some(item) = self.outbox.first().cloned() else {
                     return Ok(TickOutcome::SentPadding);
                 };
-                let frame = Frame::new(FrameType::Deposit, deposit.encode());
+                let frame = match item.wake {
+                    // D-052: ask the relay to wake the reader's phone.
+                    Some(kind) => {
+                        let mut body = vec![kind.to_byte()];
+                        body.extend_from_slice(&deposit.encode());
+                        Frame::new(FrameType::DepositWake, body)
+                    }
+                    None => Frame::new(FrameType::Deposit, deposit.encode()),
+                };
                 match self.transport.exchange(&frame) {
                     Ok(resp) if resp.kind == FrameType::Ack => {
                         let removed = self.outbox.remove(0);
@@ -3172,10 +3380,11 @@ impl Engine {
             Content::decode(&plaintext).ok()
         };
         self.persist_session(*fingerprint)?;
+        let peer_ref = void_proto::receipt::message_ref(payload);
         let delivered = match decrypted {
             // A confirmation on the standby is what `standby_heard` acts on.
             Some(Content::Confirm) => None,
-            other => self.deliver_content(fingerprint, other, now_ms)?,
+            other => self.deliver_content(fingerprint, other, Some(peer_ref), now_ms)?,
         };
         self.standby_heard(fingerprint, now_ms / 1000)?;
         Ok(delivered)
@@ -3208,7 +3417,8 @@ impl Engine {
             self.primary_confirmed(fingerprint, now_ms / 1000)?;
             return Ok(None);
         }
-        self.deliver_content(fingerprint, decrypted, now_ms)
+        let peer_ref = void_proto::receipt::message_ref(payload);
+        self.deliver_content(fingerprint, decrypted, Some(peer_ref), now_ms)
     }
 
     /// Act on decrypted content from a contact: store and return a message,
@@ -3217,11 +3427,13 @@ impl Engine {
         &mut self,
         fingerprint: &[u8; 32],
         decrypted: Option<Content>,
+        peer_ref: Option<void_proto::receipt::MessageRef>,
         now_ms: u64,
     ) -> ClientResult<Option<ReceivedMessage>> {
         match decrypted {
             Some(Content::Text(text)) => {
-                self.store_incoming_message(*fingerprint, &text, now_ms / 1000, None);
+                self.store_incoming_message(*fingerprint, &text, now_ms / 1000, None, peer_ref);
+                self.note_delivered(fingerprint, peer_ref);
                 Ok(Some(ReceivedMessage {
                     contact_fingerprint: *fingerprint,
                     text,
@@ -3238,7 +3450,9 @@ impl Engine {
                     &caption,
                     now_ms / 1000,
                     Some(attachment.clone()),
+                    peer_ref,
                 );
+                self.note_delivered(fingerprint, peer_ref);
                 Ok(Some(ReceivedMessage {
                     contact_fingerprint: *fingerprint,
                     text: caption,
@@ -3255,6 +3469,10 @@ impl Engine {
             }
             Some(Content::Timer(code)) => {
                 self.receive_timer(fingerprint, code, now_ms / 1000);
+                Ok(None)
+            }
+            Some(Content::Receipt(receipt)) => {
+                self.receive_receipt(fingerprint, &receipt);
                 Ok(None)
             }
             Some(Content::Call(signal)) => {
@@ -3322,6 +3540,7 @@ impl Engine {
                     // Rung from when it arrived here, not when it was sent: the
                     // callee gets the full ring whatever the mailbox delay was.
                     started_at: now,
+                    group: offer.group,
                 };
                 self.calls.insert(fingerprint, call.clone());
                 Some(CallEvent::Incoming(call))
@@ -3338,14 +3557,41 @@ impl Engine {
                     return None;
                 }
                 call.answered = true;
-                Some(CallEvent::Answered(call.clone()))
+                let event = CallEvent::Answered(call.clone());
+                if call.group {
+                    self.send_rosters();
+                }
+                Some(event)
+            }
+            CallSignal::Roster(roster) => {
+                // Only from the one whose call this engine answered: a call
+                // they placed one-to-one becomes a group call when they add
+                // someone, and this is how the first person learns it.
+                let call = self.calls.get_mut(&fingerprint)?;
+                if call.call_id != roster.call_id || call.role != Role::Callee {
+                    return None;
+                }
+                call.group = true;
+                Some(CallEvent::Roster {
+                    contact_fingerprint: fingerprint,
+                    call_id: roster.call_id,
+                    members: roster
+                        .members
+                        .iter()
+                        .map(|m| (m.fingerprint, m.name.clone()))
+                        .collect(),
+                })
             }
             CallSignal::End(end) => {
                 let call = self.calls.get(&fingerprint)?;
                 if call.call_id != end.call_id {
                     return None;
                 }
+                let was_group_leg = call.group && call.answered && call.role == Role::Caller;
                 self.calls.remove(&fingerprint);
+                if was_group_leg {
+                    self.send_rosters();
+                }
                 Some(CallEvent::Ended {
                     contact_fingerprint: fingerprint,
                     call_id: end.call_id,
@@ -3629,6 +3875,7 @@ impl Engine {
             attachment: None,
             group_post: None,
             notice: false,
+            peer_ref: None,
         }
     }
 
@@ -3732,6 +3979,9 @@ pub struct ActiveCall {
     /// Unix seconds when this end started ringing, for
     /// [`RING_TIMEOUT_SECONDS`] and [`CALLER_TIMEOUT_SECONDS`].
     pub started_at: u64,
+    /// One leg of a group call (D-053). For the caller, set on every leg
+    /// once a second person is added; for the callee, as the offer said.
+    pub group: bool,
 }
 
 impl Drop for ActiveCall {
@@ -3767,6 +4017,16 @@ pub enum CallEvent {
         contact_fingerprint: [u8; 32],
         /// Which call.
         call_id: [u8; 16],
+    },
+    /// Who else is on the group call with `contact_fingerprint`, its host
+    /// (D-053). Replaces any earlier roster for the call.
+    Roster {
+        /// The host.
+        contact_fingerprint: [u8; 32],
+        /// Which call.
+        call_id: [u8; 16],
+        /// Everyone else on it: fingerprint, and the host's name for them.
+        members: Vec<([u8; 32], String)>,
     },
     /// A call ended, from either side.
     Ended {

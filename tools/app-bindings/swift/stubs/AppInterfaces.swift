@@ -44,6 +44,27 @@ final class Notifier: NSObject {
     func takePendingConversation() -> Data? { nil }
 }
 
+enum NotificationContent: String {
+    case generic
+    case senderName
+    case preview
+    static var current: NotificationContent { .generic }
+}
+
+// Push.swift
+@MainActor
+final class PushCenter {
+    static let shared = PushCenter()
+    static var production: Bool { false }
+    var onTokens: ((Data, Data) -> Void)?
+    var onAnswer: (() -> Void)?
+    var onEnd: (() -> Void)?
+    var isRinging: Bool { false }
+    func reportIncoming(name: String?, video: Bool, callId: Data?) {}
+    func endCall(answeredElsewhere: Bool = false) {}
+    func clearMessagePushes() {}
+}
+
 @MainActor
 final class Ringer {
     static let shared = Ringer()

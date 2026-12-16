@@ -485,7 +485,7 @@ final class EndToEndUITests: XCTestCase {
     private func launch(as name: String) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments += [
-            "-uiTestsSkipOnboarding", "-uiTestsAttachmentFixture",
+            "-uiTestsSkipOnboarding", "-uiTestsAttachmentFixture", "-uiTestsAllowScreenshots",
             "-uiTestsDataSuffix", "\(run)\(name)", "-uiTestsRelay", relay,
         ]
         if headlessAudio {

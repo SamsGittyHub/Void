@@ -418,6 +418,21 @@ struct SecurityHomeView: View {
             }
 
             Section {
+                Toggle(isOn: Binding(get: { state.readReceipts }, set: { state.setReadReceipts($0) })) {
+                    row(icon: "checkmark.circle.fill", tint: Theme.accent, title: "Read receipts", detail: nil)
+                }
+                .accessibilityIdentifier("readReceiptsToggle")
+                row(
+                    icon: "eye.slash.fill", tint: Theme.verified, title: "Screenshots and recording",
+                    detail: "Blocked")
+                    .accessibilityIdentifier("screenShieldRow")
+            } header: {
+                Text("Privacy")
+            } footer: {
+                Text("With read receipts on, your contacts see when you've read their messages, and you see when they've read yours. Turn them off and neither happens; they still see that a message arrived. Screenshots and screen recordings of Void come out blank, and Void hides itself while the screen is being recorded or shared.")
+            }
+
+            Section {
                 NavigationLink {
                     LocalNotificationSettings()
                 } label: {
@@ -611,10 +626,11 @@ struct LocalNotificationSettings: View {
                 }
             } footer: {
                 Text(
-                    "Void tells you about messages and calls while it is running: open, for about "
-                        + "half a minute after you leave it, and for as long as a call lasts. It has no "
-                        + "server that can wake your phone, so anything sent while Void is closed "
-                        + "arrives when you next open it. Nothing about these goes through Apple."
+                    "When Void is closed, its relay asks Apple to tell your phone: \"New message\", "
+                        + "or a call that rings like a phone call, on the lock screen too. Apple and the "
+                        + "relay never learn who it is from or what it says; the relay does learn which "
+                        + "mailboxes are this phone's, and Apple when your phone is woken. Who is "
+                        + "calling shows once you open Void."
                 )
             }
 

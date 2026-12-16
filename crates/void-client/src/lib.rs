@@ -71,6 +71,8 @@ pub enum ClientError {
     CallInProgress,
     /// No call is in progress with that contact.
     NoSuchCall,
+    /// The group call already has as many people as it can take (D-053).
+    CallFull,
     /// The relay would not take an attachment's blob: it is full, or the
     /// token names a different blob.
     AttachmentRefused,
@@ -120,6 +122,7 @@ impl core::fmt::Display for ClientError {
             ClientError::NoSuchInvite => "no such invitation",
             ClientError::CallInProgress => "already on a call with this contact",
             ClientError::NoSuchCall => "no call in progress with this contact",
+            ClientError::CallFull => "the call is full",
             ClientError::AttachmentRefused => "the relay would not take this file",
             ClientError::AttachmentUnavailable => "the relay no longer has this file",
             ClientError::Cancelled => "cancelled",

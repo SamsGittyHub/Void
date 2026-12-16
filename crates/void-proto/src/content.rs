@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 use crate::attachment::Attachment;
 use crate::call::CallSignal;
 use crate::group::GroupMessage;
+use crate::receipt::Receipt;
 use crate::{ProtoError, Result};
 
 /// The kind byte prefixed to every ratchet plaintext.
@@ -36,6 +37,7 @@ const KIND_GROUP: u8 = 4;
 const KIND_CONFIRM: u8 = 5;
 const KIND_PROFILE: u8 = 6;
 const KIND_TIMER: u8 = 7;
+const KIND_RECEIPT: u8 = 8;
 
 /// A decrypted message's contents.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -66,6 +68,10 @@ pub enum Content {
     /// only that long. A client older than this kind drops it, and keeps
     /// messages as its own settings say.
     Timer(u8),
+    /// "These messages of yours reached me" or "…I have read them"
+    /// (D-051), naming each by its reference (`crate::receipt`). Never shown
+    /// as a message.
+    Receipt(Receipt),
 }
 
 impl Content {
@@ -94,6 +100,10 @@ impl Content {
             Content::Timer(code) => {
                 out.push(KIND_TIMER);
                 out.push(*code);
+            }
+            Content::Receipt(receipt) => {
+                out.push(KIND_RECEIPT);
+                out.extend_from_slice(&receipt.encode());
             }
             Content::Profile(picture) => {
                 out.push(KIND_PROFILE);
@@ -127,6 +137,7 @@ impl Content {
             KIND_GROUP => Ok(Content::Group(GroupMessage::decode(body)?)),
             KIND_CONFIRM if body.is_empty() => Ok(Content::Confirm),
             KIND_TIMER if body.len() == 1 => Ok(Content::Timer(body[0])),
+            KIND_RECEIPT => Ok(Content::Receipt(Receipt::decode(body)?)),
             KIND_PROFILE => match body.split_first() {
                 Some((0, [])) => Ok(Content::Profile(None)),
                 Some((1, rest)) => Ok(Content::Profile(Some(Attachment::decode(rest)?))),

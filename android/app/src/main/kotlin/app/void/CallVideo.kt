@@ -59,6 +59,24 @@ data class RemoteVideoState(val started: Boolean = false, val cameraOff: Boolean
  * would. Only the local preview is a mirror.
  */
 class CallVideo(private val context: Context, private val media: CallMedia) {
+    // --- group calls (D-053) ---------------------------------------------------
+    //
+    // The host of a group video call shows the one speaking: it forwards that
+    // person's units, untouched, to everyone else, and its own camera to the
+    // speaker — or to everyone while the host is the one talking. A leg
+    // changes whose picture it gets only at a keyframe of the new one, so no
+    // decoder starts mid-stream.
+
+    /** Every leg: [media] first, then the host's others. */
+    private val legs = java.util.concurrent.CopyOnWriteArrayList(listOf(media))
+    private val groupLock = Any()
+    /** What each leg gets now, and what it should get from the next keyframe: [HOST] or a leg. */
+    private val current = HashMap<CallMedia, Any>()
+    private val wanted = HashMap<CallMedia, Any>()
+    private var shown: CallMedia? = null
+    private var wantShown: CallMedia? = null
+    private val hostKeyframe = AtomicBoolean(false)
+
     /** Called on the main thread when the other end's video changes state. */
     var onRemoteState: ((RemoteVideoState) -> Unit)? = null
 
@@ -147,7 +165,7 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
     /** Turn the camera on or off. Off, nothing is captured; the wire is the same size either way. */
     fun setCamera(on: Boolean) {
         isCameraOn = on
-        media.setCamera(on)
+        legs.forEach { it.setCamera(on) }
         if (on) startCamera() else stopCamera()
     }
 
@@ -328,7 +346,9 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
         val info = MediaCodec.BufferInfo()
         var lastKeyframeRequest = 0L
         while (running.get() && !Thread.currentThread().isInterrupted) {
-            if (media.videoNeedsKeyframe && System.nanoTime() - lastKeyframeRequest > KEYFRAME_SPACING_NS) {
+            val wantsKeyframe = hostKeyframe.get() || legs.any { it.videoNeedsKeyframe }
+            if (wantsKeyframe && System.nanoTime() - lastKeyframeRequest > KEYFRAME_SPACING_NS) {
+                hostKeyframe.set(false)
                 lastKeyframeRequest = System.nanoTime()
                 runCatching { codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
             }
@@ -352,7 +372,7 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
                     val data = if (keyframe) (parameterSets ?: ByteArray(0)) + bytes else bytes
                     stats.encoded++
                     val elapsed = ((System.nanoTime() - started) / 1_000_000).toInt()
-                    if (media.pushVideo(VideoUnit(data, keyframe, sensorTurns, elapsed))) {
+                    if (sendOwn(VideoUnit(data, keyframe, sensorTurns, elapsed))) {
                         stats.sent++
                     } else {
                         stats.dropped++
@@ -370,14 +390,98 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
      * Take every unit that arrived with the last receive. Runs on [CallAudio]'s
      * receiving thread, so it never blocks: a full queue drops the oldest.
      */
-    fun drainRemote() {
+    fun drainRemote(from: CallMedia) {
+        val group = legs.size > 1
         while (true) {
-            val unit = media.takeVideo() ?: break
+            val unit = from.takeVideo() ?: break
             stats.received++
+            if (group) {
+                // Host: forward to whoever gets this leg's picture; show it if
+                // it is the one on screen.
+                val (targets, show) = synchronized(groupLock) {
+                    val targets = legs.filter { it !== from && take(from, it, unit.keyframe) }
+                    var show = shown === from
+                    if (!show && wantShown === from && unit.keyframe) {
+                        shown = from
+                        show = true
+                    }
+                    targets to show
+                }
+                targets.forEach { it.pushVideo(unit) }
+                if (!show) continue
+            }
             while (!incoming.offer(unit)) incoming.poll()
         }
-        val off = media.peerCameraOff
-        if (off != remote.cameraOff) updateRemote(remote.copy(cameraOff = off))
+        if (!group || synchronized(groupLock) { shown === from }) {
+            val off = from.peerCameraOff
+            if (off != remote.cameraOff) updateRemote(remote.copy(cameraOff = off))
+        }
+    }
+
+    /** This end's own unit, to every leg that gets this end's picture. */
+    private fun sendOwn(unit: VideoUnit): Boolean {
+        val targets = if (legs.size > 1) {
+            synchronized(groupLock) { legs.filter { take(HOST, it, unit.keyframe) } }
+        } else {
+            legs.toList()
+        }
+        var sent = true
+        for (leg in targets) if (!leg.pushVideo(unit)) sent = false
+        return sent
+    }
+
+    /** Under [groupLock]: whether `leg` gets a unit from `source`, switching it over at a keyframe. */
+    private fun take(source: Any, leg: CallMedia, keyframe: Boolean): Boolean {
+        if (current[leg] === source) return true
+        if (wanted[leg] === source && keyframe) {
+            current[leg] = source
+            return true
+        }
+        return false
+    }
+
+    /** Host: a leg for someone just added to a group video call. */
+    fun addLeg(leg: CallMedia) {
+        legs += leg
+        leg.setCamera(isCameraOn)
+        hostKeyframe.set(true)
+        setSpeaker(null)
+    }
+
+    /** Host: a leg that has gone. */
+    fun removeLeg(leg: CallMedia) {
+        legs.remove(leg)
+        synchronized(groupLock) {
+            current.remove(leg)
+            wanted.remove(leg)
+            current.entries.removeAll { it.value === leg }
+            if (shown === leg) shown = null
+        }
+        setSpeaker(null)
+    }
+
+    /**
+     * Host: who is speaking — a leg, or null for the host. Everyone else gets
+     * the speaker's picture and the speaker gets the host's; while the host
+     * speaks, everyone gets the host's, and the host shows whoever spoke last.
+     */
+    fun setSpeaker(speaker: CallMedia?) {
+        if (legs.size < 2) return
+        synchronized(groupLock) {
+            val s = speaker?.takeIf { legs.contains(it) }
+            if (s != null) {
+                wantShown = s
+            } else if (wantShown == null || !legs.contains(wantShown)) {
+                wantShown = legs.firstOrNull()
+            }
+            var hostWanted = false
+            for (leg in legs) {
+                val want: Any = if (s == null || s === leg) HOST else s
+                wanted[leg] = want
+                if (want === HOST && current[leg] !== HOST) hostWanted = true
+            }
+            if (hostWanted) hostKeyframe.set(true)
+        }
     }
 
     private fun decodeLoop() {
@@ -476,6 +580,9 @@ class CallVideo(private val context: Context, private val media: CallMedia) {
         remote = state
         main.post { onRemoteState?.invoke(state) }
     }
+
+    /** The host's own picture, as a source. */
+    private object HOST
 
     companion object {
         private const val FPS = 15

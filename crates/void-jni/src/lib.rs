@@ -1431,6 +1431,76 @@ pub extern "system" fn Java_app_void_VoidCore_enginePlaceCall(
     })
 }
 
+/// Adds a contact to the call this engine hosts (D-053). Writes the leg's call
+/// id and media secret as `enginePlaceCall` does. Returns the status: `Ok`,
+/// `TooLarge` when the call is full, `Failed` otherwise.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_app_void_VoidCore_engineAddToCall(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    fingerprint: JByteArray,
+    onion_address: JString,
+    port: jint,
+    now: jlong,
+    out_call_id: JByteArray,
+    out_media_secret: JByteArray,
+) -> jint {
+    let env = &mut env;
+    guard(VoidStatus::Internal as jint, || {
+        let fp = read_bytes(env, &fingerprint);
+        let address = read_string(env, &onion_address);
+        if engine == 0 || fp.len() != 32 {
+            return VoidStatus::BadArgument as jint;
+        }
+        let Ok(addr_c) = std::ffi::CString::new(address) else {
+            return VoidStatus::BadArgument as jint;
+        };
+        let mut call_id = [0u8; 16];
+        let mut secret = [0u8; 32];
+        let status = unsafe {
+            void_ffi::void_engine_add_to_call(
+                engine as *mut VoidEngine,
+                fp.as_ptr(),
+                addr_c.as_ptr(),
+                port as u16,
+                now as u64,
+                call_id.as_mut_ptr(),
+                secret.as_mut_ptr(),
+            )
+        };
+        if status != VoidStatus::Ok {
+            return status as jint;
+        }
+        if env
+            .set_byte_array_region(&out_call_id, 0, &to_jbytes(&call_id))
+            .is_err()
+            || env
+                .set_byte_array_region(&out_media_secret, 0, &to_jbytes(&secret))
+                .is_err()
+        {
+            return VoidStatus::Internal as jint;
+        }
+        VoidStatus::Ok as jint
+    })
+}
+
+/// How many more people the call this engine hosts can take (D-053).
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_engineCallRoom(
+    _env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+) -> jint {
+    guard(0, || {
+        if engine == 0 {
+            return 0;
+        }
+        unsafe { void_ffi::void_engine_call_room(engine as *const VoidEngine) as jint }
+    })
+}
+
 /// Answers a call. Writes the call id and media secret as `enginePlaceCall`
 /// does, `outPortAndVideo[0]` the port and `[1]` 1 for a video call, and
 /// returns the caller's onion address, or an empty string on failure.
@@ -2493,6 +2563,61 @@ pub extern "system" fn Java_app_void_VoidCore_setDisappearingTimer(
                 code,
                 now as u64,
             ) as jint
+        }
+    })
+}
+
+/// Mark a conversation read and send a read receipt if allowed (D-051).
+/// How many messages changed, or -1.
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_markRead(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    fingerprint: JByteArray,
+) -> jint {
+    let env = &mut env;
+    guard(-1, || {
+        let Some(fp) = read_id32(env, &fingerprint) else {
+            return -1;
+        };
+        if engine == 0 {
+            return -1;
+        }
+        unsafe { void_ffi::void_engine_mark_read(engine as *mut VoidEngine, fp.as_ptr()) }
+    })
+}
+
+/// Whether read receipts are on (D-051).
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_readReceipts(
+    _env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+) -> jboolean {
+    guard(0, || unsafe {
+        if engine == 0 {
+            return 0;
+        }
+        u8::from(void_ffi::void_engine_read_receipts(
+            engine as *const VoidEngine,
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_void_VoidCore_setReadReceipts(
+    _env: JNIEnv,
+    _class: JClass,
+    engine: jlong,
+    on: jboolean,
+) -> jint {
+    guard(VoidStatus::Internal as jint, || {
+        if engine == 0 {
+            return VoidStatus::BadArgument as jint;
+        }
+        unsafe {
+            void_ffi::void_engine_set_read_receipts(engine as *mut VoidEngine, on != 0) as jint
         }
     })
 }

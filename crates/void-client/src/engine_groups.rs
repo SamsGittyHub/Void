@@ -574,6 +574,15 @@ impl Engine {
             message_id,
             record,
             false,
+            // A post wakes the reader's phone; membership changes do not.
+            matches!(
+                content,
+                Content::Group(void_proto::group::GroupMessage {
+                    body: void_proto::group::GroupBody::Post { .. },
+                    ..
+                })
+            )
+            .then_some(void_proto::push::WakeKind::Message),
         )?;
         Ok(message_id)
     }

@@ -69,6 +69,15 @@ class VoidPrefs(context: Context) {
     )
         private set
 
+    /** D-052: keep running in the background, for messages and calls with the phone locked. */
+    var stayConnected by mutableStateOf(prefs.getBoolean(STAY_CONNECTED, true))
+        private set
+
+    fun updateStayConnected(value: Boolean) {
+        stayConnected = value
+        prefs.edit().putBoolean(STAY_CONNECTED, value).apply()
+    }
+
     /** Whether Void has asked for permission to notify, so it asks only once. */
     var askedForNotifications: Boolean
         get() = prefs.getBoolean(ASKED_NOTIFICATIONS, false)
@@ -100,5 +109,6 @@ class VoidPrefs(context: Context) {
         const val NOTIFICATION_CONTENT = "notificationContent"
         const val RELOCK_AFTER = "relockAfter"
         const val ASKED_NOTIFICATIONS = "askedForNotifications"
+        const val STAY_CONNECTED = "stayConnected"
     }
 }

@@ -71,6 +71,10 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<!-- D-052: a call rings through a VoIP push and CallKit, and a
+		     message push may wake Void to fetch over Tor. -->
+		<string>voip</string>
+		<string>remote-notification</string>
 	</array>
 
 	<!-- The relay this build reaches: its onion address, which is its public

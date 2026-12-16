@@ -69,6 +69,9 @@ struct CallView: View {
 
             VStack(spacing: 0) {
                 topBar
+                if call.group {
+                    participants
+                }
                 Spacer()
                 if call.phase == .active {
                     // Not an apology — an instruction. Users who know about the
@@ -116,6 +119,11 @@ struct CallView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $state.showingAddToCall) {
+            AddToCallSheet()
+                .environmentObject(state)
+                .presentationDetents([.medium, .large])
+        }
         .sheet(isPresented: $showingDetails) {
             CallDetails(call: call, stats: state.callStats, video: state.videoStats)
                 .presentationDetents([.medium])
@@ -129,6 +137,28 @@ struct CallView: View {
         } message: {
             Text(VoidCore.videoCallDisclosure)
         }
+    }
+
+    /// Who else is on a group call (D-053), under the top bar.
+    private var participants: some View {
+        let host = call.role == .callee ? "\(contactName) (hosting)" : contactName
+        let names = [host] + call.others.map { $0.connected ? $0.name : "\($0.name) (ringing)" }
+        return VStack(spacing: 4) {
+            Label("Group call · \(names.count + 1) people", systemImage: "person.3.fill")
+                .font(.caption.weight(.semibold))
+            Text(names.joined(separator: ", "))
+                .font(.footnote)
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+        }
+        .foregroundStyle(.white.opacity(0.9))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.ultraThinMaterial))
+        .padding(.top, 10)
+        .padding(.horizontal, 24)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("callParticipants")
     }
 
     private func portrait(subtitle: String) -> some View {
@@ -208,7 +238,7 @@ struct CallView: View {
     private var controls: some View {
         // With the camera's two controls there are five; at full size they
         // overflow a phone.
-        let crowded = call.phase == .active && offersCamera
+        let crowded = call.phase == .active && (offersCamera || state.canAddToCall)
         let size: CGFloat = crowded ? 54 : 64
         return HStack(spacing: crowded ? 12 : 22) {
             if call.phase == .active {
@@ -240,6 +270,12 @@ struct CallView: View {
                     }
                     .disabled(!state.isCameraOn)
                     .accessibilityIdentifier("flipCameraButton")
+                }
+                if state.canAddToCall {
+                    CallControl(systemImage: "person.badge.plus", label: "Add", diameter: size) {
+                        state.showingAddToCall = true
+                    }
+                    .accessibilityIdentifier("addToCallButton")
                 }
             }
             CallControl(
@@ -472,6 +508,7 @@ struct IncomingCallView: View {
     let contactName: String
     let fingerprint: Data
     let isVideo: Bool
+    var isGroup = false
     let isVerified: Bool
     var onAnswer: () -> Void
     var onDecline: () -> Void
@@ -492,7 +529,9 @@ struct IncomingCallView: View {
                     Text(contactName)
                         .font(.largeTitle.weight(.semibold))
                         .foregroundStyle(.white)
-                    Label(isVideo ? "Void video call" : "Void call", systemImage: isVideo ? "video.fill" : "phone.fill")
+                    Label(
+                        (isGroup ? "Void group " : "Void ") + (isVideo ? "video call" : "call"),
+                        systemImage: isGroup ? "person.3.fill" : (isVideo ? "video.fill" : "phone.fill"))
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white.opacity(0.75))
 
@@ -617,5 +656,47 @@ struct CallDisclosureView: View {
             .padding(24)
         }
         .preferredColorScheme(.dark)
+    }
+}
+
+/// Pick someone to add to the call this end hosts (D-053). The host carries
+/// everyone's audio — and video, on a video call — so it says how many more
+/// the call can take.
+struct AddToCallSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(state.addableToCall) { contact in
+                        Button {
+                            state.addToCall(contact.id)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Avatar(name: contact.name, fingerprint: contact.id, size: 36)
+                                Text(contact.name.isEmpty ? "Unnamed contact" : contact.name)
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                        .accessibilityIdentifier("addToCall-\(contact.name)")
+                    }
+                } footer: {
+                    Text(
+                        "Room for \(state.callRoom) more. Everyone's audio\(state.activeCall?.video == true ? " and video" : "") "
+                            + "goes through your phone, so you carry the call: if you hang up, it ends for everyone. "
+                            + "Each person you add sees the others' names as you have them."
+                    )
+                }
+            }
+            .navigationTitle("Add to call")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
     }
 }

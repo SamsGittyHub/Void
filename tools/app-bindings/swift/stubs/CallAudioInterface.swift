@@ -14,7 +14,16 @@ struct CallStats: Equatable {
 final class CallAudio: @unchecked Sendable {
     init(media: CallMedia) throws {}
     var currentStats: CallStats { CallStats() }
-    var afterReceive: (@Sendable () -> Void)?
+    var afterReceive: (@Sendable (CallMedia) -> Void)?
+    var loudestLeg: CallMedia? { nil }
+    var openLegs: Int { 1 }
+    @discardableResult
+    func addLeg(
+        _ media: CallMedia,
+        onConnected: @escaping @Sendable () -> Void,
+        onDropped: @escaping @Sendable (_ connectionClosed: Bool) -> Void
+    ) throws -> Int { 0 }
+    func removeLeg(_ id: Int) {}
     var onConnected: (@Sendable () -> Void)?
     var onDropped: (@Sendable (_ connectionClosed: Bool) -> Void)?
     var isMuted: Bool {

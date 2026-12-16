@@ -26,6 +26,9 @@ final class CallVideo: @unchecked Sendable {
     func stop() {}
     func setCamera(on: Bool) {}
     func flipCamera() {}
-    func drainRemote() {}
+    func drainRemote(from leg: CallMedia) {}
+    func addLeg(_ leg: CallMedia) {}
+    func removeLeg(_ leg: CallMedia) {}
+    func setSpeaker(_ speaker: CallMedia?) {}
     @MainActor static func requestCamera(_ completion: @escaping @MainActor (Bool) -> Void) {}
 }

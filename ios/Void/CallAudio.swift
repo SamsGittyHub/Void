@@ -2,6 +2,16 @@
 //
 //  Captures, encodes, sends, receives, decodes and plays one call's audio.
 //
+//  ## Group calls (D-053)
+//
+//  A call has one leg — one media connection — for each person on the other
+//  end. Someone on a group call who is not hosting it has one, to the host.
+//  The host has one per person and is the hub: every 20 ms it sends each of
+//  them a mix of its own microphone and everyone else's latest frame, encoded
+//  for that leg alone, so each hears everyone but themselves. Every leg keeps
+//  the constant cadence below; a group call looks, on each circuit, like a
+//  one-to-one call.
+//
 //  ## Why the codec is here and not in Rust
 //
 //  `void-crypto` has two third-party dependencies and a CI check that fails
@@ -47,17 +57,41 @@ struct CallStats: Equatable {
 }
 
 final class CallAudio: @unchecked Sendable {
-    private let media: CallMedia
+    /// One media connection, to one person (D-053). Its mutable state is
+    /// guarded by `CallAudio.lock`.
+    private final class Leg: @unchecked Sendable {
+        let id: Int
+        let media: CallMedia
+        let encoder: AVAudioConverter
+        let decoder: AVAudioConverter
+        let player = AVAudioPlayerNode()
+        var open = true
+        var heardFrom = false
+        var scheduledFrames = 0
+        /// Decoded frames waiting to be mixed into what the others hear.
+        var mix: [[Float]] = []
+        /// How loud they are, smoothed: which picture a group video call shows.
+        var level: Float = 0
+        var onConnected: (@Sendable () -> Void)?
+        var onDropped: (@Sendable (_ connectionClosed: Bool) -> Void)?
+
+        init(id: Int, media: CallMedia, encoder: AVAudioConverter, decoder: AVAudioConverter) {
+            self.id = id
+            self.media = media
+            self.encoder = encoder
+            self.decoder = decoder
+        }
+    }
+
     private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private var legs: [Leg] = []
+    private var nextLegId = 1
 
     /// 16 kHz mono float: what the encoder takes and the decoder produces.
     /// Wideband speech is what a circuit this slow carries without the delay
     /// growing further.
     private let pcmFormat: AVAudioFormat
     private let opusFormat: AVAudioFormat
-    private let encoder: AVAudioConverter
-    private let decoder: AVAudioConverter
     private var captureConverter: AVAudioConverter?
 
     private let samplesPerFrame: Int
@@ -65,10 +99,9 @@ final class CallAudio: @unchecked Sendable {
 
     private let lock = NSLock()
     private var captured: [Float] = []
-    private var scheduledFrames = 0
     private var muted = false
     private var running = false
-    private var heardFrom = false
+    private var engineStarted = false
     private var interruptionObserver: NSObjectProtocol?
     private var engineObservers: [NSObjectProtocol] = []
     /// Engine restarts happen here, one at a time, never on an audio thread.
@@ -80,22 +113,28 @@ final class CallAudio: @unchecked Sendable {
     /// Counts so far. Any thread.
     var currentStats: CallStats { lock.withLock { stats } }
 
-    /// Called on the receiving thread after every receive, whatever it
-    /// produced — where a video call takes the frames that arrived with it, on
-    /// the thread that already holds them, so video adds no thread of its own
-    /// to the network side. Set before `start`.
-    var afterReceive: (@Sendable () -> Void)?
+    /// Called on a leg's receiving thread after every receive, whatever it
+    /// produced, with that leg's media — where a video call takes the frames
+    /// that arrived with it, on the thread that already holds them, so video
+    /// adds no thread of its own to the network side. Set before `start`.
+    var afterReceive: (@Sendable (CallMedia) -> Void)?
 
-    /// Called once, on the receiving thread, when the first authenticated
-    /// frame arrives — audio or silence. For the caller, that is the answer.
-    /// Set before `start`.
-    var onConnected: (@Sendable () -> Void)?
-    /// Called once, from an audio thread, when the call is over from this
-    /// end's point of view: `true` if the connection closed — nearly always the
-    /// other end hanging up, whose relayed "ended" arrives seconds later —
-    /// `false` if it stalled, open but carrying nothing authenticated for ten
-    /// seconds. Set before `start`.
-    var onDropped: (@Sendable (_ connectionClosed: Bool) -> Void)?
+    /// Called once, on the receiving thread, when the first leg's first
+    /// authenticated frame arrives — audio or silence. For the caller, that is
+    /// the answer. Set before `start`.
+    var onConnected: (@Sendable () -> Void)? {
+        get { lock.withLock { legs.first?.onConnected } }
+        set { lock.withLock { legs.first?.onConnected = newValue } }
+    }
+    /// Called once, from an audio thread, when the first leg is over from
+    /// this end's point of view: `true` if the connection closed — nearly
+    /// always the other end hanging up, whose relayed "ended" arrives seconds
+    /// later — `false` if it stalled, open but carrying nothing authenticated
+    /// for ten seconds. Set before `start`.
+    var onDropped: (@Sendable (_ connectionClosed: Bool) -> Void)? {
+        get { lock.withLock { legs.first?.onDropped } }
+        set { lock.withLock { legs.first?.onDropped = newValue } }
+    }
 
     /// At most this much received audio waits to be played. Tor delivers late
     /// packets in clumps (runs of half a second and more are in the
@@ -110,7 +149,6 @@ final class CallAudio: @unchecked Sendable {
     private static let maxCapturedMs = 200
 
     init(media: CallMedia) throws {
-        self.media = media
         let frameMs = Int(VoidCore.frameDurationMs)
         let sampleRate = 16_000.0
         let perFrame = Int(sampleRate) * frameMs / 1000
@@ -133,17 +171,78 @@ final class CallAudio: @unchecked Sendable {
             mBitsPerChannel: 0,
             mReserved: 0
         )
-        guard let opus = AVAudioFormat(streamDescription: &description),
-            let encoder = AVAudioConverter(from: pcm, to: opus),
-            let decoder = AVAudioConverter(from: opus, to: pcm)
+        guard let opus = AVAudioFormat(streamDescription: &description) else { throw VoidError.failed }
+        pcmFormat = pcm
+        opusFormat = opus
+        legs = [try makeLeg(id: 0, media: media)]
+    }
+
+    /// A leg's own encoder and decoder: Opus keeps state from frame to frame,
+    /// so one stream per codec.
+    private func makeLeg(id: Int, media: CallMedia) throws -> Leg {
+        guard let encoder = AVAudioConverter(from: pcmFormat, to: opusFormat),
+            let decoder = AVAudioConverter(from: opusFormat, to: pcmFormat)
         else { throw VoidError.failed }
         encoder.bitRate = 16_000
         encoder.bitRateStrategy = AVAudioBitRateStrategy_Constant
-        pcmFormat = pcm
-        opusFormat = opus
-        self.encoder = encoder
-        self.decoder = decoder
+        return Leg(id: id, media: media, encoder: encoder, decoder: decoder)
     }
+
+    // MARK: Group calls (D-053)
+
+    /// Host: add a leg for someone just added to the call, its media already
+    /// connected. Returns its id, for `removeLeg`.
+    @discardableResult
+    func addLeg(
+        _ media: CallMedia,
+        onConnected: @escaping @Sendable () -> Void,
+        onDropped: @escaping @Sendable (_ connectionClosed: Bool) -> Void
+    ) throws -> Int {
+        let id = lock.withLock { () -> Int in
+            defer { nextLegId += 1 }
+            return nextLegId
+        }
+        let leg = try makeLeg(id: id, media: media)
+        leg.onConnected = onConnected
+        leg.onDropped = onDropped
+        let started = lock.withLock { () -> Bool in
+            legs.append(leg)
+            return engineStarted
+        }
+        #if DEBUG
+            let headless = Self.headless
+        #else
+            let headless = false
+        #endif
+        if started, !headless {
+            audioQueue.sync {
+                engine.attach(leg.player)
+                engine.connect(leg.player, to: engine.mainMixerNode, format: pcmFormat)
+                leg.player.play()
+            }
+        }
+        if isRunning {
+            spawn("void-call-receive-\(leg.id)") { [self] in receiveLoop(leg) }
+        }
+        return leg.id
+    }
+
+    /// Host: take a leg off the call — they hung up or dropped.
+    func removeLeg(_ id: Int) {
+        guard let leg = lock.withLock({ legs.first { $0.id == id } }) else { return }
+        close(leg)
+    }
+
+    /// The leg whose person is loudest now, if anyone is speaking: whose
+    /// picture a group video call shows.
+    var loudestLeg: CallMedia? {
+        lock.withLock {
+            legs.filter { $0.open && $0.level > 0.02 }.max { $0.level < $1.level }?.media
+        }
+    }
+
+    /// How many legs are still connected.
+    var openLegs: Int { lock.withLock { legs.filter(\.open).count } }
 
     /// Ask for the microphone, once, at the moment the user chooses to call or
     /// answer — not mid-call, and not at launch for a feature they may never
@@ -202,7 +301,9 @@ final class CallAudio: @unchecked Sendable {
                     running = true
                 }
                 spawn("void-call-send") { [self] in sendLoop() }
-                spawn("void-call-receive") { [self] in receiveLoop() }
+                for leg in lock.withLock({ legs }) {
+                    spawn("void-call-receive-\(leg.id)") { [self] in receiveLoop(leg) }
+                }
                 return
             }
         #endif
@@ -220,7 +321,9 @@ final class CallAudio: @unchecked Sendable {
         let echoCancellation = (try? engine.inputNode.setVoiceProcessingEnabled(true)) != nil
         lock.withLock { stats.echoCancellation = echoCancellation }
 
-        engine.attach(player)
+        for leg in lock.withLock({ legs }) {
+            engine.attach(leg.player)
+        }
         try wireAndStart()
 
         interruptionObserver = NotificationCenter.default.addObserver(
@@ -252,7 +355,9 @@ final class CallAudio: @unchecked Sendable {
 
         lock.withLock { running = true }
         spawn("void-call-send") { [self] in sendLoop() }
-        spawn("void-call-receive") { [self] in receiveLoop() }
+        for leg in lock.withLock({ legs }) {
+            spawn("void-call-receive-\(leg.id)") { [self] in receiveLoop(leg) }
+        }
     }
 
     /// Connect the microphone tap and the player in the formats the hardware
@@ -272,17 +377,25 @@ final class CallAudio: @unchecked Sendable {
         // Connected in the decoder's own format; the mixer converts to the
         // hardware's. Connecting with `format: nil` left the player expecting
         // one format and receiving another.
-        engine.connect(player, to: engine.mainMixerNode, format: pcmFormat)
+        let players = lock.withLock { legs.map(\.player) }
+        for player in players {
+            engine.connect(player, to: engine.mainMixerNode, format: pcmFormat)
+        }
         engine.prepare()
         try engine.start()
-        player.play()
+        for player in players {
+            player.play()
+        }
+        lock.withLock { engineStarted = true }
     }
 
     /// On `audioQueue`: the engine was stopped under the call. Start it again.
     private func restart() {
         guard isRunning else { return }
         engine.stop()
-        lock.withLock { scheduledFrames = 0 }
+        lock.withLock {
+            for leg in legs { leg.scheduledFrames = 0 }
+        }
         do {
             try wireAndStart()
         } catch {
@@ -304,7 +417,8 @@ final class CallAudio: @unchecked Sendable {
             running = false
             return was
         }
-        media.close()
+        let all = lock.withLock { legs }
+        for leg in all { leg.media.close() }
         if let observer = interruptionObserver {
             NotificationCenter.default.removeObserver(observer)
             interruptionObserver = nil
@@ -321,7 +435,7 @@ final class CallAudio: @unchecked Sendable {
                 if Self.headless { return }
             #endif
             engine.inputNode.removeTap(onBus: 0)
-            player.stop()
+            for leg in all { leg.player.stop() }
             engine.stop()
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
@@ -404,15 +518,35 @@ final class CallAudio: @unchecked Sendable {
                 captured.removeFirst(samplesPerFrame)
                 return next
             }
-            let payload = frame.flatMap(encode) ?? Data()
-            lock.withLock {
-                if payload.isEmpty { stats.sentSilence += 1 } else { stats.sentAudio += 1 }
+            let open = lock.withLock { legs.filter(\.open) }
+            if open.isEmpty { return }
+            // Host: each leg's next decoded frame, taken once this tick, to go
+            // to everyone else.
+            var latest: [Int: [Float]] = [:]
+            if open.count > 1 {
+                lock.withLock {
+                    for leg in open where !leg.mix.isEmpty {
+                        latest[leg.id] = leg.mix.removeFirst()
+                    }
+                }
             }
-            if !media.send(payload) {
-                // Refused because the connection is gone: whichever of the two
-                // threads notices first, a closed connection means the same.
-                dropped(connectionClosed: true)
-                return
+            for (index, leg) in open.enumerated() {
+                var mixed = frame
+                for (id, pcm) in latest where id != leg.id {
+                    mixed = Self.add(pcm, to: mixed)
+                }
+                let payload = mixed.flatMap { encode($0, with: leg.encoder) } ?? Data()
+                if index == 0 {
+                    lock.withLock {
+                        if payload.isEmpty { stats.sentSilence += 1 } else { stats.sentAudio += 1 }
+                    }
+                }
+                if !leg.media.send(payload) {
+                    // Refused because the connection is gone: whichever of the
+                    // two threads notices first, a closed connection means the
+                    // same.
+                    dropped(leg, connectionClosed: true)
+                }
             }
             deadline += frameNanos
             let now = DispatchTime.now().uptimeNanoseconds
@@ -426,9 +560,18 @@ final class CallAudio: @unchecked Sendable {
         }
     }
 
+    /// One frame added to another, held inside full scale.
+    private static func add(_ pcm: [Float], to frame: [Float]?) -> [Float] {
+        guard var out = frame else { return pcm }
+        for i in 0..<min(out.count, pcm.count) {
+            out[i] = max(-1, min(1, out[i] + pcm[i]))
+        }
+        return out
+    }
+
     /// Encode one 20 ms frame. `nil` if the encoder produced nothing usable,
     /// in which case silence goes out instead.
-    private func encode(_ samples: [Float]) -> Data? {
+    private func encode(_ samples: [Float], with encoder: AVAudioConverter) -> Data? {
         guard let pcm = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(samplesPerFrame)),
             let channel = pcm.floatChannelData?[0]
         else { return nil }
@@ -467,52 +610,68 @@ final class CallAudio: @unchecked Sendable {
 
     // MARK: Receiving
 
-    private func receiveLoop() {
+    private func receiveLoop(_ leg: Leg) {
         var lastHeard = Date()
-        while isRunning {
-            let received = media.receive()
-            afterReceive?()
+        while isRunning, lock.withLock({ leg.open }) {
+            let received = leg.media.receive()
+            afterReceive?(leg.media)
             switch received {
             case .audio(let frame):
                 lastHeard = Date()
                 lock.withLock { stats.receivedAudio += 1 }
-                announceConnected()
-                play(frame)
+                announceConnected(leg)
+                play(frame, on: leg)
             case .silence:
                 lastHeard = Date()
-                lock.withLock { stats.receivedSilence += 1 }
-                announceConnected()
+                lock.withLock {
+                    stats.receivedSilence += 1
+                    leg.level *= 0.8
+                }
+                announceConnected(leg)
             case .nothing:
                 if Date().timeIntervalSince(lastHeard) > Self.dropAfterSeconds {
-                    dropped(connectionClosed: false)
+                    dropped(leg, connectionClosed: false)
                     return
                 }
             case .closed:
-                if isRunning { dropped(connectionClosed: true) }
+                if isRunning { dropped(leg, connectionClosed: true) }
                 return
             }
         }
     }
 
-    private func announceConnected() {
-        let first = lock.withLock { () -> Bool in
-            defer { heardFrom = true }
-            return !heardFrom
+    private func announceConnected(_ leg: Leg) {
+        let (first, callback) = lock.withLock { () -> (Bool, (@Sendable () -> Void)?) in
+            defer { leg.heardFrom = true }
+            return (!leg.heardFrom, leg.onConnected)
         }
-        if first { onConnected?() }
+        if first { callback?() }
     }
 
-    private func dropped(connectionClosed: Bool) {
-        let wasRunning = lock.withLock { () -> Bool in
-            let was = running
-            running = false
-            return was
+    /// A leg is over. The call goes on while any leg is open: on a group call
+    /// the host decides, from `onDropped`, whether it is over.
+    private func dropped(_ leg: Leg, connectionClosed: Bool) {
+        let (wasOpen, callback) = lock.withLock { () -> (Bool, (@Sendable (Bool) -> Void)?) in
+            let was = leg.open
+            leg.open = false
+            leg.mix.removeAll()
+            if !legs.contains(where: \.open) { running = false }
+            return (was, leg.onDropped)
         }
-        media.close()
-        if wasRunning { onDropped?(connectionClosed) }
+        leg.media.close()
+        if wasOpen { callback?(connectionClosed) }
     }
 
-    private func play(_ frame: Data) {
+    /// Close a leg on purpose: no `onDropped`.
+    private func close(_ leg: Leg) {
+        lock.withLock {
+            leg.open = false
+            leg.mix.removeAll()
+        }
+        leg.media.close()
+    }
+
+    private func play(_ frame: Data, on leg: Leg) {
         #if DEBUG
             // Headless, the player was never attached to the engine, and
             // scheduling a buffer on it raises — which ended the app the first
@@ -523,6 +682,8 @@ final class CallAudio: @unchecked Sendable {
                 return
             }
         #endif
+        let player = leg.player
+        let decoder = leg.decoder
         let compressed = AVAudioCompressedBuffer(
             format: opusFormat, packetCapacity: 1, maximumPacketSize: max(frame.count, 1))
         frame.withUnsafeBytes { src in
@@ -550,8 +711,27 @@ final class CallAudio: @unchecked Sendable {
         }
         guard status != .error, error == nil, pcm.frameLength > 0 else { return }
 
+        // For the host of a group call: how loud, and a copy for the others.
+        if let channel = pcm.floatChannelData?[0] {
+            let samples = Array(UnsafeBufferPointer(start: channel, count: Int(pcm.frameLength)))
+            let rms = (samples.reduce(0) { $0 + $1 * $1 } / Float(max(samples.count, 1))).squareRoot()
+            lock.withLock {
+                leg.level = leg.level * 0.8 + rms * 0.2
+                if legs.count > 1 {
+                    var frame = Array(samples.prefix(samplesPerFrame))
+                    if frame.count < samplesPerFrame {
+                        frame += [Float](repeating: 0, count: samplesPerFrame - frame.count)
+                    }
+                    leg.mix.append(frame)
+                    // At most a few frames behind; older ones are dropped, as
+                    // for playback.
+                    if leg.mix.count > 5 { leg.mix.removeFirst(leg.mix.count - 5) }
+                }
+            }
+        }
+
         let maxQueued = Self.maxQueuedPlaybackMs / Int(VoidCore.frameDurationMs)
-        let behind = lock.withLock { scheduledFrames >= maxQueued }
+        let behind = lock.withLock { leg.scheduledFrames >= maxQueued }
         if behind {
             // Drop the oldest audio rather than fall further behind. `stop`
             // discards everything scheduled; each dropped buffer's completion
@@ -560,12 +740,12 @@ final class CallAudio: @unchecked Sendable {
             player.play()
         }
         lock.withLock {
-            scheduledFrames += 1
+            leg.scheduledFrames += 1
             stats.played += 1
         }
         player.scheduleBuffer(pcm) { [weak self] in
             guard let self else { return }
-            self.lock.withLock { self.scheduledFrames = max(0, self.scheduledFrames - 1) }
+            self.lock.withLock { leg.scheduledFrames = max(0, leg.scheduledFrames - 1) }
         }
     }
 

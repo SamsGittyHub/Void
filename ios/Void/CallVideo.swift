@@ -22,6 +22,16 @@
 //  encoder produces beyond the lane is dropped by the core and answered with a
 //  keyframe, never queued — queued video is delay that never goes away.
 //
+//  ## Group video calls (D-053)
+//
+//  The host of a group video call has a leg to each person and shows the one
+//  speaking: it forwards that person's units, untouched, to everyone else, and
+//  its own camera to the speaker — or to everyone, while the host is the one
+//  talking. A leg changes whose picture it gets only at a keyframe of the new
+//  picture, so a decoder never starts mid-stream: from another phone that is
+//  within four seconds, its longest keyframe interval; from the host's own
+//  camera, at once.
+//
 //  ## The Simulator has no camera
 //
 //  On the Simulator, and only there, the picture is a generated test pattern —
@@ -44,7 +54,23 @@ struct RemoteVideoState: Equatable {
 
 /// One video call's pictures, both ways.
 final class CallVideo: NSObject, @unchecked Sendable {
+    /// Whose picture a leg gets, on a group call this end hosts.
+    private enum Source: Equatable {
+        case host
+        case leg(ObjectIdentifier)
+    }
+
     private let media: CallMedia
+    /// Every leg: `media` first, then the host's others (D-053).
+    private var legs: [CallMedia] = []
+    /// What each leg is getting now, and what it should get from the next
+    /// keyframe of it.
+    private var current: [ObjectIdentifier: Source] = [:]
+    private var wanted: [ObjectIdentifier: Source] = [:]
+    /// The leg whose picture is shown here, and the one to show from its next
+    /// keyframe.
+    private var shown: ObjectIdentifier?
+    private var wantShown: ObjectIdentifier?
     /// The other end's picture. Hosted by `RemoteVideoView`.
     let remoteLayer = AVSampleBufferDisplayLayer()
     /// This end's own picture: the camera's preview, or the test pattern.
@@ -94,6 +120,7 @@ final class CallVideo: NSObject, @unchecked Sendable {
 
     init(media: CallMedia) {
         self.media = media
+        legs = [media]
         #if targetEnvironment(simulator)
             localView = SampleBufferView()
         #else
@@ -164,7 +191,9 @@ final class CallVideo: NSObject, @unchecked Sendable {
             cameraOn = on
             if on { forceKeyframe = true }
         }
-        media.setCamera(on: on)
+        for leg in lock.withLock({ legs }) {
+            leg.setCamera(on: on)
+        }
         if on {
             startCapture()
         } else {
@@ -280,13 +309,22 @@ final class CallVideo: NSObject, @unchecked Sendable {
             return (current, force)
         }
         guard let active else { return }
-        active.encode(pixels, at: time, keyframe: keyframe || media.videoNeedsKeyframe)
+        let needs = lock.withLock { legs }.contains { $0.videoNeedsKeyframe }
+        active.encode(pixels, at: time, keyframe: keyframe || needs)
     }
 
     private func sendUnit(_ data: Data, keyframe: Bool) {
         let elapsed = (DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
-        let sent = media.pushVideo(
-            VideoUnit(data: data, keyframe: keyframe, rotation: 0, timestampMs: UInt32(truncatingIfNeeded: elapsed)))
+        let unit = VideoUnit(
+            data: data, keyframe: keyframe, rotation: 0, timestampMs: UInt32(truncatingIfNeeded: elapsed))
+        let targets = lock.withLock { () -> [CallMedia] in
+            guard legs.count > 1 else { return legs }
+            return legs.filter { take(.host, for: $0, keyframe: keyframe) }
+        }
+        var sent = true
+        for leg in targets where !leg.pushVideo(unit) {
+            sent = false
+        }
         lock.withLock {
             if sent {
                 counts.sent += 1
@@ -302,17 +340,106 @@ final class CallVideo: NSObject, @unchecked Sendable {
 
     /// Take every frame that arrived with the last receive and show them. Runs
     /// on `CallAudio`'s receiving thread, so it must never block.
-    func drainRemote() {
+    func drainRemote(from leg: CallMedia) {
         var units: [VideoUnit] = []
-        while let unit = media.takeVideo() {
+        while let unit = leg.takeVideo() {
             units.append(unit)
         }
-        let cameraOff = media.peerCameraOff
-        lock.withLock { counts.received += units.count }
+        let id = ObjectIdentifier(leg)
+        let group = lock.withLock { legs.count > 1 }
+        if group {
+            // Host: forward to whoever is getting this leg's picture, and show
+            // it here if it is the one on screen.
+            var toShow: [VideoUnit] = []
+            for unit in units {
+                let (targets, show) = lock.withLock { () -> ([CallMedia], Bool) in
+                    let targets = legs.filter {
+                        ObjectIdentifier($0) != id && take(.leg(id), for: $0, keyframe: unit.keyframe)
+                    }
+                    var show = shown == id
+                    if !show, wantShown == id, unit.keyframe {
+                        shown = id
+                        show = true
+                    }
+                    return (targets, show)
+                }
+                for target in targets { _ = target.pushVideo(unit) }
+                if show { toShow.append(unit) }
+            }
+            units = toShow
+        }
+        let onScreen = lock.withLock { () -> Bool in
+            counts.received += units.count
+            return !group || shown == id
+        }
         if !units.isEmpty {
             decodeQueue.async { [weak self] in self?.show(units) }
         }
-        updateRemote { $0.cameraOff = cameraOff }
+        if onScreen {
+            let cameraOff = leg.peerCameraOff
+            updateRemote { $0.cameraOff = cameraOff }
+        }
+    }
+
+    // MARK: Group calls (D-053)
+
+    /// Host: a leg for someone just added to a group video call.
+    func addLeg(_ leg: CallMedia) {
+        lock.withLock {
+            legs.append(leg)
+            forceKeyframe = true
+        }
+        leg.setCamera(on: isCameraOn)
+        setSpeaker(nil)
+    }
+
+    /// Host: a leg that has gone.
+    func removeLeg(_ leg: CallMedia) {
+        let id = ObjectIdentifier(leg)
+        lock.withLock {
+            legs.removeAll { ObjectIdentifier($0) == id }
+            current[id] = nil
+            wanted[id] = nil
+            for (key, source) in current where source == .leg(id) { current[key] = nil }
+            if shown == id { shown = nil }
+        }
+        setSpeaker(nil)
+    }
+
+    /// Host: who is speaking — a leg, or `nil` for the host itself. Everyone
+    /// else gets the speaker's picture and the speaker gets the host's; while
+    /// the host speaks everyone gets the host's, and the host keeps showing
+    /// whoever spoke last.
+    func setSpeaker(_ speaker: CallMedia?) {
+        lock.withLock {
+            guard legs.count > 1 else { return }
+            let s = speaker.map(ObjectIdentifier.init)
+            if let s, legs.contains(where: { ObjectIdentifier($0) == s }) {
+                wantShown = s
+            } else if wantShown == nil || !legs.contains(where: { ObjectIdentifier($0) == wantShown }) {
+                wantShown = legs.first.map(ObjectIdentifier.init)
+            }
+            var hostWanted = false
+            for leg in legs {
+                let id = ObjectIdentifier(leg)
+                let want: Source = (s == nil || s == id) ? .host : .leg(s!)
+                wanted[id] = want
+                if want == .host, current[id] != .host { hostWanted = true }
+            }
+            if hostWanted { forceKeyframe = true }
+        }
+    }
+
+    /// Under `lock`: whether `leg` should get a unit from `source`, switching
+    /// it over at a keyframe if that is what it wants.
+    private func take(_ source: Source, for leg: CallMedia, keyframe: Bool) -> Bool {
+        let id = ObjectIdentifier(leg)
+        if current[id] == source { return true }
+        if wanted[id] == source, keyframe {
+            current[id] = source
+            return true
+        }
+        return false
     }
 
     private func show(_ units: [VideoUnit]) {

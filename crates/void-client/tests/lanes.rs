@@ -208,11 +208,14 @@ fn each_mailbox_is_collected_over_a_connection_of_its_own_and_the_send_stream_on
         let seen = &log[&main];
         assert!(!seen.kinds.is_empty());
         assert!(
-            seen.kinds.iter().all(|k| *k == FrameType::Deposit),
+            // A deposit with a wake hint (D-052) is still a deposit.
+            seen.kinds
+                .iter()
+                .all(|k| matches!(k, FrameType::Deposit | FrameType::DepositWake)),
             "the send stream carries deposits only — no padding frame, no collection: {:?}",
             seen.kinds
                 .iter()
-                .filter(|k| **k != FrameType::Deposit)
+                .filter(|k| !matches!(k, FrameType::Deposit | FrameType::DepositWake))
                 .collect::<Vec<_>>()
         );
     }

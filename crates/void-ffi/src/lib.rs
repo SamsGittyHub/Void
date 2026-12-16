@@ -506,6 +506,7 @@ fn encode_stored_messages(
             DeliveryState::Collected => 2,
             DeliveryState::Failed => 3,
             DeliveryState::Received => 4,
+            DeliveryState::Read => 5,
         });
         out.extend_from_slice(&m.timestamp.to_le_bytes());
         out.extend_from_slice(&(m.body.len() as u32).to_le_bytes());
@@ -1522,6 +1523,7 @@ fn client_status(e: void_client::ClientError) -> VoidStatus {
         E::InvalidInvite => VoidStatus::BadArgument,
         E::NotInGroup => VoidStatus::NotInGroup,
         E::GroupTooLarge => VoidStatus::TooLarge,
+        E::CallFull => VoidStatus::TooLarge,
         E::Blocked => VoidStatus::Blocked,
         E::BadPassphrase => VoidStatus::BadPassphrase,
         _ => VoidStatus::Failed,
@@ -2177,6 +2179,131 @@ pub unsafe extern "C" fn void_engine_set_disappearing_timer(
             Err(e) => client_status(e),
         }
     })
+}
+
+/// Mark everything received from a contact as read (D-051), and send them a
+/// read receipt if this user allows them. Call when the conversation is on
+/// screen with the app in front. Returns how many messages changed, or -1.
+///
+/// # Safety
+/// `engine` must be valid. `fingerprint` must be valid for 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_mark_read(
+    engine: *mut VoidEngine,
+    fingerprint: *const u8,
+) -> i32 {
+    if engine.is_null() || fingerprint.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut fp = [0u8; 32];
+        std::ptr::copy_nonoverlapping(fingerprint, fp.as_mut_ptr(), 32);
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return -1;
+        };
+        match guard.mark_read(&fp) {
+            Ok(n) => i32::try_from(n).unwrap_or(i32::MAX),
+            Err(_) => -1,
+        }
+    }))
+    .unwrap_or(-1)
+}
+
+/// Whether this user sends and sees read receipts (D-051).
+///
+/// # Safety
+/// `engine` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_read_receipts(engine: *const VoidEngine) -> bool {
+    if engine.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| match (*engine).inner.lock() {
+        Ok(guard) => guard.read_receipts(),
+        Err(_) => false,
+    }))
+    .unwrap_or(false)
+}
+
+/// Turn read receipts on or off (D-051). Delivered receipts are unaffected.
+///
+/// # Safety
+/// `engine` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_set_read_receipts(
+    engine: *mut VoidEngine,
+    on: bool,
+) -> VoidStatus {
+    if engine.is_null() {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        guard.set_read_receipts(on);
+        VoidStatus::Ok
+    })
+}
+
+/// Hand the engine this phone's push tokens (D-052): `alert` from
+/// `registerForRemoteNotifications`, `voip` from PushKit (may be empty), and
+/// whether they are for Apple's production service. An empty `alert` turns
+/// pushes off. The engine registers with the relay on its next tick.
+///
+/// # Safety
+/// `engine` must be valid. `alert` must be valid for `alert_len` bytes, and
+/// `voip` for `voip_len`; either may be null with length zero.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_set_push_tokens(
+    engine: *mut VoidEngine,
+    alert: *const u8,
+    alert_len: usize,
+    voip: *const u8,
+    voip_len: usize,
+    production: bool,
+) -> VoidStatus {
+    if engine.is_null()
+        || (alert.is_null() && alert_len != 0)
+        || (voip.is_null() && voip_len != 0)
+        || alert_len > void_proto::push::MAX_TOKEN_LEN
+        || voip_len > void_proto::push::MAX_TOKEN_LEN
+    {
+        return VoidStatus::BadArgument;
+    }
+    let alert = if alert_len == 0 {
+        &[][..]
+    } else {
+        core::slice::from_raw_parts(alert, alert_len)
+    };
+    let voip = if voip_len == 0 {
+        &[][..]
+    } else {
+        core::slice::from_raw_parts(voip, voip_len)
+    };
+    guard(|| {
+        let Ok(mut guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        guard.set_push_tokens(alert, voip, production);
+        VoidStatus::Ok
+    })
+}
+
+/// Whether the relay has this phone's current push registration.
+///
+/// # Safety
+/// `engine` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_push_registered(engine: *const VoidEngine) -> bool {
+    if engine.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| match (*engine).inner.lock() {
+        Ok(guard) => guard.push_registered(),
+        Err(_) => false,
+    }))
+    .unwrap_or(false)
 }
 
 /// Set the PIN Void asks for when it opens and when it returns, and
@@ -4613,6 +4740,70 @@ pub unsafe extern "C" fn void_engine_place_call(
     })
 }
 
+/// Add a contact to the call this engine placed, making it a group call
+/// (D-053), given another onion service published for their leg. Writes the
+/// leg's call id and media secret, as [`void_engine_place_call`] does.
+/// `TooLarge` when the call is full; `Failed` when this engine is not hosting
+/// a call, or they are on it already.
+///
+/// # Safety
+/// As [`void_engine_place_call`].
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_add_to_call(
+    engine: *mut VoidEngine,
+    fingerprint: *const u8,
+    onion_address: *const c_char,
+    port: u16,
+    now: u64,
+    out_call_id: *mut u8,
+    out_media_secret: *mut u8,
+) -> VoidStatus {
+    if engine.is_null()
+        || fingerprint.is_null()
+        || onion_address.is_null()
+        || out_call_id.is_null()
+        || out_media_secret.is_null()
+        || !plausible_seconds(now)
+    {
+        return VoidStatus::BadArgument;
+    }
+    guard(|| {
+        let Ok(address) = CStr::from_ptr(onion_address).to_str() else {
+            return VoidStatus::BadArgument;
+        };
+        let mut fp = [0u8; 32];
+        fp.copy_from_slice(std::slice::from_raw_parts(fingerprint, 32));
+        let Ok(mut engine_guard) = (*engine).inner.lock() else {
+            return VoidStatus::Internal;
+        };
+        match engine_guard.add_to_call(&fp, address, port, now) {
+            Ok(call) => {
+                std::ptr::copy_nonoverlapping(call.call_id.as_ptr(), out_call_id, 16);
+                std::ptr::copy_nonoverlapping(call.media_secret.as_ptr(), out_media_secret, 32);
+                VoidStatus::Ok
+            }
+            Err(e) => client_status(e),
+        }
+    })
+}
+
+/// How many more people the call this engine hosts can take: 0 if it is not
+/// hosting one, or it is full (D-053).
+///
+/// # Safety
+/// `engine` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn void_engine_call_room(engine: *const VoidEngine) -> u32 {
+    if engine.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| match (*engine).inner.lock() {
+        Ok(guard) => guard.call_room() as u32,
+        Err(_) => 0,
+    }))
+    .unwrap_or(0)
+}
+
 /// The caller's side has seen the callee's first authenticated media frame
 /// ([`VoidMediaRecv::Audio`] or [`VoidMediaRecv::Silence`]): the call is
 /// answered. Stops the ring timer without waiting for the relayed answer.
@@ -4718,14 +4909,18 @@ pub unsafe extern "C" fn void_engine_end_call(
 /// Layout, repeated per event:
 ///
 /// ```text
-///   u8(kind)              1 = incoming, 2 = answered, 3 = ended, 4 = missed
+///   u8(kind)              1 = incoming, 2 = answered, 3 = ended, 4 = missed,
+///                         5 = roster
 ///   raw(fingerprint : 32)
 ///   raw(call_id : 16)
 ///   u8(end_reason)        0 unless kind == 3
 ///   u32 LE(address_len)
-///   raw(address)          empty unless kind == 1
+///   raw(address)          the caller's address for kind 1; for kind 5 the
+///                         roster: u8(n) || n × (raw(fp : 32) || u8(len) ||
+///                         name); otherwise empty
 ///   u16 LE(port)          0 unless kind == 1
-///   u8(flags)             bit 0: a video call (kinds 1 and 2)
+///   u8(flags)             bit 0: a video call (kinds 1 and 2);
+///                         bit 1: a leg of a group call (kind 1, D-053)
 /// ```
 ///
 /// "Missed" is a call that never rang here: it arrived too late to be live,
@@ -4754,15 +4949,16 @@ fn encode_call_events(events: &[void_client::engine::CallEvent]) -> Vec<u8> {
     use void_client::engine::CallEvent;
     let mut out = Vec::new();
     for event in events {
+        let roster;
         #[allow(clippy::type_complexity)]
-        let (kind, peer, call_id, reason, address, port, video): (
+        let (kind, peer, call_id, reason, address, port, flags): (
             u8,
             &[u8; 32],
             &[u8; 16],
             u8,
             &[u8],
             u16,
-            bool,
+            u8,
         ) = match event {
             CallEvent::Incoming(call) => (
                 1,
@@ -4771,9 +4967,32 @@ fn encode_call_events(events: &[void_client::engine::CallEvent]) -> Vec<u8> {
                 0,
                 call.onion_address.as_bytes(),
                 call.port,
-                call.video,
+                u8::from(call.video) | (u8::from(call.group) << 1),
             ),
-            CallEvent::Answered(call) => (2, &call.peer, &call.call_id, 0, &[], 0, call.video),
+            CallEvent::Answered(call) => (
+                2,
+                &call.peer,
+                &call.call_id,
+                0,
+                &[],
+                0,
+                u8::from(call.video),
+            ),
+            CallEvent::Roster {
+                contact_fingerprint,
+                call_id,
+                members,
+            } => {
+                let mut bytes = vec![members.len() as u8];
+                for (fp, name) in members {
+                    let name = &name.as_bytes()[..name.len().min(255)];
+                    bytes.extend_from_slice(fp);
+                    bytes.push(name.len() as u8);
+                    bytes.extend_from_slice(name);
+                }
+                roster = bytes;
+                (5, contact_fingerprint, call_id, 0, &roster[..], 0, 0)
+            }
             CallEvent::Ended {
                 contact_fingerprint,
                 call_id,
@@ -4785,12 +5004,12 @@ fn encode_call_events(events: &[void_client::engine::CallEvent]) -> Vec<u8> {
                 VoidCallEndReason::from_proto(*reason),
                 &[],
                 0,
-                false,
+                0,
             ),
             CallEvent::Missed {
                 contact_fingerprint,
                 call_id,
-            } => (4, contact_fingerprint, call_id, 0, &[], 0, false),
+            } => (4, contact_fingerprint, call_id, 0, &[], 0, 0),
         };
         out.push(kind);
         out.extend_from_slice(peer);
@@ -4799,7 +5018,7 @@ fn encode_call_events(events: &[void_client::engine::CallEvent]) -> Vec<u8> {
         out.extend_from_slice(&(address.len() as u32).to_le_bytes());
         out.extend_from_slice(address);
         out.extend_from_slice(&port.to_le_bytes());
-        out.push(u8::from(video));
+        out.push(flags);
     }
     out
 }
@@ -4921,6 +5140,7 @@ mod tests {
                         attachment: None,
                         group_post: None,
                         notice: false,
+                        peer_ref: None,
                     },
                 ),
                 (
@@ -4934,6 +5154,7 @@ mod tests {
                         attachment: Some(attachment),
                         group_post: None,
                         notice: false,
+                        peer_ref: None,
                     },
                 ),
             ],
@@ -6122,6 +6343,7 @@ mod tests {
             onion_address: String::from("abc.onion"),
             port: 9999,
             video: true,
+            group: false,
             answered: false,
             started_at: 0,
         };

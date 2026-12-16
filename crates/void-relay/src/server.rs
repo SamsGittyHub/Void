@@ -10,28 +10,33 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use void_proto::queue::QueueId;
-use void_proto::wake::{WakeRegistration, MAX_PUSH_DELAY_SECONDS};
+use void_proto::push::{PushRegistration, WakeKind, MAX_MESSAGE_PUSH_DELAY_SECONDS};
 
 use crate::blobs::BlobStore;
 use crate::protocol::{
     BlobGet, BlobPut, Collect, Delivery, Frame, FrameType, Retrieve, FRAME_SIZE,
 };
+use crate::push::{PushRegistry, PushTarget};
 use crate::store::{Config, QueueStore};
 use crate::{RelayError, RelayResult};
 
-/// Something that can deliver a push wake signal.
+/// Something that can deliver a push (D-052).
 ///
-/// Abstracted so the relay core has no dependency on APNs or FCM, and so tests
-/// can assert on what would have been sent. FR-NOTIF-01 requires the push carry
-/// no sender, no preview, no queue id, and no metadata — the only argument here
-/// is a rotating wake identifier, which is the type-level enforcement of that.
+/// Abstracted so the relay core has no dependency on APNs, and so tests can
+/// assert on what would have been sent. FR-NOTIF-01 requires the push carry
+/// no sender, no preview, no queue id: the arguments here are where to send
+/// it and whether it is a message or a call, which is the type-level
+/// enforcement of that.
 pub trait PushSender: Send + Sync {
-    /// Send a content-free wake signal.
-    ///
-    /// `delay_seconds` is the randomised delay from §9.3.1's mitigation list;
-    /// implementations must actually honour it rather than sending immediately.
-    fn wake(&self, wake_id: &[u8; 16], delay_seconds: u64);
+    /// Wake `target` for a message or a call, after `delay_seconds`.
+    /// Implementations must honour the delay rather than send at once, and
+    /// must not block the caller.
+    fn wake(&self, target: &PushTarget, kind: WakeKind, delay_seconds: u64);
+
+    /// Tokens the push service said are gone since the last call, to forget.
+    fn gone(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
 }
 
 /// A push sender that does nothing. The default: FR-NOTIF-04 makes push opt-in,
@@ -39,7 +44,7 @@ pub trait PushSender: Send + Sync {
 pub struct NoPush;
 
 impl PushSender for NoPush {
-    fn wake(&self, _wake_id: &[u8; 16], _delay_seconds: u64) {}
+    fn wake(&self, _target: &PushTarget, _kind: WakeKind, _delay_seconds: u64) {}
 }
 
 /// The relay.
@@ -54,6 +59,8 @@ pub struct Relay {
     /// must not hold up anyone's messages.
     blobs: Mutex<BlobStore>,
     push: Box<dyn PushSender>,
+    /// Which phones to wake for which mailboxes (D-052).
+    registrations: Mutex<PushRegistry>,
     shutdown: AtomicBool,
     /// Counts requests that may have changed what is held, so a caller
     /// keeping a snapshot (D-049) knows when to write one.
@@ -71,6 +78,7 @@ impl Relay {
             store: Mutex::new(QueueStore::new(config)),
             blobs: Mutex::new(BlobStore::new(config.blobs)),
             push,
+            registrations: Mutex::new(PushRegistry::default()),
             shutdown: AtomicBool::new(false),
             changes: AtomicU64::new(0),
         }
@@ -93,6 +101,12 @@ impl Relay {
             .map_err(|_| RelayError::Io)?
             .snapshot(&mut w);
         self.blobs
+            .lock()
+            .map_err(|_| RelayError::Io)?
+            .snapshot(&mut w);
+        // D-052, after everything older relays wrote, so their snapshots
+        // still load.
+        self.registrations
             .lock()
             .map_err(|_| RelayError::Io)?
             .snapshot(&mut w);
@@ -119,6 +133,12 @@ impl Relay {
             .lock()
             .map_err(|_| RelayError::Io)?
             .restore(&mut r, now)?;
+        if r.remaining() > 0 {
+            self.registrations
+                .lock()
+                .map_err(|_| RelayError::Io)?
+                .restore(&mut r, now)?;
+        }
         r.finish().map_err(|_| RelayError::Malformed)?;
         Ok((records, blobs))
     }
@@ -131,6 +151,8 @@ impl Relay {
         if matches!(
             request.kind,
             FrameType::Deposit
+                | FrameType::DepositWake
+                | FrameType::WakeRegister
                 | FrameType::Retrieve
                 | FrameType::Collect
                 | FrameType::BlobPut
@@ -140,6 +162,7 @@ impl Relay {
         }
         match request.kind {
             FrameType::Deposit => self.handle_deposit(request, now),
+            FrameType::DepositWake => self.handle_deposit_wake(request, now),
             FrameType::Challenge => self.handle_challenge(request, now),
             FrameType::Retrieve => self.handle_retrieve(request, now),
             FrameType::Collect => self.handle_collect(request, now),
@@ -189,24 +212,47 @@ impl Relay {
     }
 
     fn handle_deposit(&self, request: &Frame, now: u64) -> RelayResult<Frame> {
-        let deposit = void_proto::envelope::Deposit::decode(&request.body)
-            .map_err(|_| RelayError::Malformed)?;
-        let wake = {
+        self.deposit(&request.body, None, now)
+    }
+
+    /// A deposit that should wake its reader's phone (D-052).
+    fn handle_deposit_wake(&self, request: &Frame, now: u64) -> RelayResult<Frame> {
+        let (&kind, body) = request.body.split_first().ok_or(RelayError::Malformed)?;
+        let kind = WakeKind::from_byte(kind).map_err(|_| RelayError::Malformed)?;
+        self.deposit(body, Some(kind), now)
+    }
+
+    fn deposit(&self, body: &[u8], wake: Option<WakeKind>, now: u64) -> RelayResult<Frame> {
+        let deposit =
+            void_proto::envelope::Deposit::decode(body).map_err(|_| RelayError::Malformed)?;
+        let stored = {
             let mut store = self.store.lock().map_err(|_| RelayError::Io)?;
             store.deposit(deposit.queue_id, &deposit.sealed, now)
         };
-        match wake {
-            Ok(Some(wake_id)) => {
-                // §9.3.1 mitigation: randomised delay before the push, so that
-                // deposit time and push time do not correlate tightly.
-                let delay = void_crypto::rand::below(MAX_PUSH_DELAY_SECONDS + 1)
-                    .map_err(|_| RelayError::Entropy)?;
-                self.push.wake(&wake_id, delay);
-                Ok(Frame::new(FrameType::Ack, Vec::new()))
-            }
-            Ok(None) => Ok(Frame::new(FrameType::Ack, Vec::new())),
-            Err(_) => Ok(Frame::new(FrameType::Refuse, Vec::new())),
+        if stored.is_err() {
+            return Ok(Frame::new(FrameType::Refuse, Vec::new()));
         }
+        if let Some(kind) = wake {
+            let target = self
+                .registrations
+                .lock()
+                .map_err(|_| RelayError::Io)?
+                .target_for(&deposit.queue_id, now);
+            if let Some(target) = target {
+                // A message waits a random few seconds, so its push and its
+                // deposit do not line up exactly for anyone watching Apple's
+                // side; a call has to ring.
+                let delay = match kind {
+                    WakeKind::Message => {
+                        void_crypto::rand::below(MAX_MESSAGE_PUSH_DELAY_SECONDS + 1)
+                            .map_err(|_| RelayError::Entropy)?
+                    }
+                    WakeKind::Call => 0,
+                };
+                self.push.wake(&target, kind, delay);
+            }
+        }
+        Ok(Frame::new(FrameType::Ack, Vec::new()))
     }
 
     fn handle_challenge(&self, request: &Frame, now: u64) -> RelayResult<Frame> {
@@ -303,24 +349,24 @@ impl Relay {
         }
     }
 
-    fn handle_wake_register(&self, request: &Frame, _now: u64) -> RelayResult<Frame> {
-        let reg = WakeRegistration::decode(&request.body).map_err(|_| RelayError::Malformed)?;
-        // The queue this registration is for travels in the first 16 bytes of
-        // the push token field's prefix in deployment; here the client sends
-        // the queue id separately in a follow-up. Keeping the registration
-        // itself queue-free is the point: see `void_proto::wake`.
-        let _ = reg;
-        Ok(Frame::new(FrameType::Ack, Vec::new()))
+    /// A phone's push registration (D-052): its tokens and the mailboxes to
+    /// wake it for. The one piece of linkage the relay holds; see
+    /// [`crate::push`].
+    fn handle_wake_register(&self, request: &Frame, now: u64) -> RelayResult<Frame> {
+        let reg = PushRegistration::decode(&request.body).map_err(|_| RelayError::Malformed)?;
+        let mut registry = self.registrations.lock().map_err(|_| RelayError::Io)?;
+        for gone in self.push.gone() {
+            registry.forget(&gone);
+        }
+        match registry.register(&reg, now) {
+            Ok(()) => Ok(Frame::new(FrameType::Ack, Vec::new())),
+            Err(_) => Ok(Frame::new(FrameType::Refuse, Vec::new())),
+        }
     }
 
-    /// Associate a queue with a wake identifier.
-    ///
-    /// Split from the frame handler because the association is the one piece of
-    /// linkage the relay does hold, and it should be obvious in review where it
-    /// is created. It is scoped to an epoch and dropped by `sweep`.
-    pub fn link_wake(&self, queue_id: QueueId, wake_id: [u8; 16], epoch: u64) -> RelayResult<()> {
-        let mut store = self.store.lock().map_err(|_| RelayError::Io)?;
-        store.register_wake(queue_id, wake_id, epoch)
+    /// How many phones are registered for pushes.
+    pub fn push_registrations(&self) -> usize {
+        self.registrations.lock().map(|r| r.len()).unwrap_or(0)
     }
 
     /// Run the retention sweep, over queues and blobs.
@@ -331,6 +377,15 @@ impl Relay {
         };
         let mut blobs = self.blobs.lock().map_err(|_| RelayError::Io)?;
         let swept = records + blobs.sweep(now);
+        {
+            let mut registry = self.registrations.lock().map_err(|_| RelayError::Io)?;
+            for gone in self.push.gone() {
+                registry.forget(&gone);
+            }
+            if registry.sweep(now) > 0 {
+                self.changes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if swept > 0 {
             self.changes.fetch_add(1, Ordering::Relaxed);
         }
@@ -482,18 +537,21 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use void_proto::envelope::{self, SEALED_RECORD_SIZE};
+    use void_proto::queue::QueueId;
     use void_proto::queue::QueueSecret;
     use void_proto::record::{Record, RecordKind};
 
     struct CountingPush {
         count: AtomicUsize,
         last_delay: Mutex<u64>,
+        last_kind: Mutex<Option<WakeKind>>,
     }
 
-    impl PushSender for CountingPush {
-        fn wake(&self, _wake_id: &[u8; 16], delay_seconds: u64) {
+    impl PushSender for Arc<CountingPush> {
+        fn wake(&self, _target: &PushTarget, kind: WakeKind, delay_seconds: u64) {
             self.count.fetch_add(1, Ordering::SeqCst);
             *self.last_delay.lock().unwrap() = delay_seconds;
+            *self.last_kind.lock().unwrap() = Some(kind);
         }
     }
 
@@ -900,18 +958,60 @@ mod tests {
     }
 
     #[test]
-    fn push_is_delayed_and_carries_only_a_wake_id() {
-        let push = CountingPush {
+    fn only_a_hinted_deposit_into_a_registered_mailbox_wakes_its_phone() {
+        let push = Arc::new(CountingPush {
             count: AtomicUsize::new(0),
             last_delay: Mutex::new(999),
-        };
-        let r = Relay::new(Config::default(), Box::new(push));
+            last_kind: Mutex::new(None),
+        });
+        let r = Relay::new(Config::default(), Box::new(Arc::clone(&push)));
         let q = [1u8; 16];
-        r.link_wake(q, [7u8; 16], 0).unwrap();
+        let reg = PushRegistration {
+            production: false,
+            replace: true,
+            alert_token: vec![5u8; 32],
+            voip_token: vec![6u8; 32],
+            queues: vec![q],
+        };
+        let ack = r
+            .handle(&Frame::new(FrameType::WakeRegister, reg.encode()), 0)
+            .unwrap();
+        assert_eq!(ack.kind, FrameType::Ack);
+        assert_eq!(r.push_registrations(), 1);
+
+        let wake = |kind: WakeKind, queue: QueueId| {
+            let mut body = vec![kind.to_byte()];
+            body.extend_from_slice(&deposit_frame(queue).body);
+            Frame::new(FrameType::DepositWake, body)
+        };
+        // A plain deposit — a receipt, cover — wakes nobody.
         r.handle(&deposit_frame(q), 0).unwrap();
-        // We cannot read the boxed sender back out, so assert via behaviour:
-        // the deposit succeeded and the relay reported no error.
-        assert_eq!(r.metrics().unwrap().records, 1);
+        assert_eq!(push.count.load(Ordering::SeqCst), 0);
+        // A message does, after a short random wait.
+        assert_eq!(
+            r.handle(&wake(WakeKind::Message, q), 0).unwrap().kind,
+            FrameType::Ack
+        );
+        assert_eq!(push.count.load(Ordering::SeqCst), 1);
+        assert!(*push.last_delay.lock().unwrap() <= MAX_MESSAGE_PUSH_DELAY_SECONDS);
+        // A call rings at once.
+        r.handle(&wake(WakeKind::Call, q), 0).unwrap();
+        assert_eq!(*push.last_kind.lock().unwrap(), Some(WakeKind::Call));
+        assert_eq!(*push.last_delay.lock().unwrap(), 0);
+        // A mailbox nobody registered: stored, no push.
+        r.handle(&wake(WakeKind::Message, [2u8; 16]), 0).unwrap();
+        assert_eq!(push.count.load(Ordering::SeqCst), 2);
+        assert_eq!(r.metrics().unwrap().records, 4);
+        // A bad kind is malformed.
+        let mut bad = wake(WakeKind::Message, q);
+        bad.body[0] = 9;
+        assert!(r.handle(&bad, 0).is_err());
+
+        // Registrations come back after a restart.
+        let snap = r.snapshot().unwrap();
+        let again = Relay::new(Config::default(), Box::new(NoPush));
+        again.restore_snapshot(&snap, 1).unwrap();
+        assert_eq!(again.push_registrations(), 1);
     }
 
     #[test]

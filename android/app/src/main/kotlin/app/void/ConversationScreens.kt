@@ -1052,7 +1052,7 @@ private fun MessageFooter(message: MessageItem) {
             val icon = when (message.delivery) {
                 DeliveryState.QUEUED -> Icons.Filled.Schedule
                 DeliveryState.DEPOSITED -> Icons.Filled.Done
-                DeliveryState.COLLECTED -> Icons.Filled.DoneAll
+                DeliveryState.COLLECTED, DeliveryState.READ -> Icons.Filled.DoneAll
                 DeliveryState.FAILED -> Icons.Filled.ErrorOutline
                 else -> null
             }
@@ -1060,7 +1060,8 @@ private fun MessageFooter(message: MessageItem) {
                 Icon(
                     icon,
                     contentDescription = null,
-                    tint = if (message.delivery == DeliveryState.DEPOSITED || message.delivery == DeliveryState.COLLECTED) accent else secondary,
+                    // Ticks in the accent colour only once they have read it (D-051).
+                    tint = if (message.delivery == DeliveryState.READ) accent else secondary,
                     modifier = Modifier.size(12.dp),
                 )
             }

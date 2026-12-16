@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -218,6 +219,28 @@ fun SecurityHomeScreen(state: AppState) {
                 detail = null,
                 onClick = { nav.push(Route.Protections) },
                 modifier = Modifier.testTag("protectionsRow"),
+            )
+        }
+
+        FormSection(
+            header = "Privacy",
+            footer = "With read receipts on, your contacts see when you've read their messages, and you see " +
+                "when they've read yours. Turn them off and neither happens; they still see that a message " +
+                "arrived. Screenshots and screen recordings of Void come out blank.",
+        ) {
+            ToggleRow(
+                title = "Read receipts",
+                checked = state.readReceipts,
+                onCheckedChange = { state.setReadReceipts(it) },
+                modifier = Modifier.testTag("readReceiptsToggle"),
+            )
+            RowDivider()
+            SettingsRow(
+                icon = Icons.Filled.VisibilityOff,
+                tint = VoidColors.verified,
+                title = "Screenshots and recording",
+                detail = "Blocked",
+                modifier = Modifier.testTag("screenShieldRow"),
             )
         }
 
@@ -532,12 +555,17 @@ fun NotificationSettingsScreen(state: AppState, onBack: () -> Unit) {
         refresh++
     }
 
+    val restricted = remember(refresh) { StayConnectedService.batteryRestricted(context) }
+    val fullScreenAllowed = remember(refresh) {
+        Build.VERSION.SDK_INT < 34 ||
+            context.getSystemService(android.app.NotificationManager::class.java)?.canUseFullScreenIntent() == true
+    }
+
     FormScreen(title = "Notifications", onBack = onBack) {
         FormSection(
-            footer = "Void tells you about messages and calls while it is running — open, or in the background " +
-                "until Android stops it to save battery. It has no server that can wake your phone, so anything " +
-                "sent while Void isn't running arrives when you next open it. Nothing about these goes through " +
-                "Google.",
+            footer = "Void tells you about messages and calls while it is running. With \"Stay connected\" on, it " +
+                "keeps running in the background — screen off and phone locked too — so messages are notified " +
+                "and calls ring. That uses more battery. Nothing about these goes through Google.",
         ) {
             FormRow(
                 title = "Notifications",
@@ -563,6 +591,32 @@ fun NotificationSettingsScreen(state: AppState, onBack: () -> Unit) {
                         runCatching { context.startActivity(intent) }
                     })
                 }
+            }
+            RowDivider()
+            ToggleRow(
+                title = "Stay connected",
+                checked = prefs.stayConnected,
+                onCheckedChange = { state.setStayConnected(it) },
+                modifier = Modifier.testTag("stayConnectedToggle"),
+            )
+            if (prefs.stayConnected && restricted) {
+                RowDivider()
+                ButtonRow("Let Void run in the background", onClick = {
+                    state.expectSystemUi()
+                    @android.annotation.SuppressLint("BatteryLife")
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                        .setData(android.net.Uri.parse("package:${context.packageName}"))
+                    runCatching { context.startActivity(intent) }
+                })
+            }
+            if (!fullScreenAllowed) {
+                RowDivider()
+                ButtonRow("Show calls on the lock screen", onClick = {
+                    state.expectSystemUi()
+                    val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT)
+                        .setData(android.net.Uri.parse("package:${context.packageName}"))
+                    runCatching { context.startActivity(intent) }
+                })
             }
         }
         FormSection(

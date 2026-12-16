@@ -31,6 +31,17 @@
     <!-- An incoming call buzzes while Void is open. -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- D-052: StayConnectedService keeps Void running in the background, so
+         a message is notified and a call rings with the phone locked. Google's
+         push service would be the alternative, and Void does not use it. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Asked for from Security → Notifications, so Android doesn't stop Void
+         to save battery. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- An incoming call shows full screen over the lock screen. -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+
     <application
         android:name="app.void.VoidApplication"
         android:allowBackup="false"
@@ -96,5 +107,19 @@
             android:name="app.void.CallService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <service
+            android:name="app.void.StayConnectedService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Stays connected to the Void relay over Tor so that end-to-end encrypted messages are notified and calls ring while the app is in the background. Void does not use Firebase Cloud Messaging." />
+        </service>
+
+        <!-- Decline, from the incoming-call notification. -->
+        <receiver
+            android:name="app.void.CallActionReceiver"
+            android:exported="false" />
     </application>
 </manifest>

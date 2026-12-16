@@ -257,6 +257,24 @@ final class AppState: ObservableObject {
     /// The conversation on screen, whose new messages are read as they arrive.
     private var visibleConversation: Data?
 
+    /// Answered on the system's call screen before the offer was read.
+    private var answerWhenOffered = false
+
+    /// How many more people the call this end hosts can take (D-053).
+    @Published private(set) var callRoom = 0
+    /// The adding-someone sheet on the call screen.
+    @Published var showingAddToCall = false
+    /// Host: everyone added to the call beyond the first person, by
+    /// fingerprint.
+    private var extraLegs: [Data: ExtraLeg] = [:]
+
+    private struct ExtraLeg {
+        var callId = Data()
+        var host: CallHost?
+        var media: CallMedia?
+        var audioLeg: Int?
+    }
+
     init(core: VoidCore, backing: VaultBacking, fingerprintWords: String) {
         worker = CoreQueue(core: core)
         self.backing = backing
@@ -274,6 +292,18 @@ final class AppState: ObservableObject {
         if let pending = Notifier.shared.takePendingConversation() {
             chatToOpen = pending
         }
+        // D-052: the relay wakes this phone through Apple for messages and
+        // calls once it has the tokens.
+        PushCenter.shared.onTokens = { [worker] alert, voip in
+            let production = PushCenter.production
+            Task {
+                _ = try? await worker.attempt {
+                    try $0.setPushTokens(alert: alert, voip: voip, production: production)
+                }
+            }
+        }
+        PushCenter.shared.onAnswer = { [weak self] in self?.answeredOnCallScreen() }
+        PushCenter.shared.onEnd = { [weak self] in self?.endedOnCallScreen() }
         Task { await loadStoredState() }
         connectTor()
         startTicking()
@@ -308,6 +338,7 @@ final class AppState: ObservableObject {
         inviteName = stored.3
         loadProfilePictures()
         await loadRetention()
+        readReceipts = await worker.run { $0.readReceipts }
         await loadPinState()
         await refreshBlocked()
         // A PIN is asked for at launch too, after the Face ID that released
@@ -454,6 +485,9 @@ final class AppState: ObservableObject {
             for message in messages {
                 announce(message)
             }
+            if messages.contains(where: { $0.fingerprint == visibleConversation }) {
+                markVisibleConversationRead()
+            }
         }
         if !update.profileChanges.isEmpty {
             loadProfilePictures()
@@ -580,6 +614,16 @@ final class AppState: ObservableObject {
         if let index = conversations.firstIndex(where: { $0.id == fingerprint }) {
             conversations[index].unread = 0
         }
+        markVisibleConversationRead()
+    }
+
+    /// The conversation on screen, with Void in front, has been read: tell
+    /// the engine, which sends a read receipt if the user allows them (D-051).
+    func markVisibleConversationRead() {
+        guard let fingerprint = visibleConversation, !isLocked,
+            UIApplication.shared.applicationState == .active
+        else { return }
+        Task { _ = await worker.run { $0.markRead(fingerprint) } }
     }
 
     func closeConversation(_ fingerprint: Data) {
@@ -726,6 +770,8 @@ final class AppState: ObservableObject {
         let away = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         if backgroundedAt != nil { relockIfDue(away: away) }
         backgroundedAt = nil
+        markVisibleConversationRead()
+        PushCenter.shared.clearMessagePushes()
         reconnectDelay = 5
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -1583,6 +1629,21 @@ final class AppState: ObservableObject {
 
     @Published private(set) var retention: RetentionPolicy = .thirtyDays
 
+    /// Whether read receipts go out and come in (D-051).
+    @Published private(set) var readReceipts = true
+
+    func setReadReceipts(_ on: Bool) {
+        readReceipts = on
+        Task {
+            do {
+                try await worker.attempt { try $0.setReadReceipts(on) }
+            } catch {
+                lastError = error.localizedDescription
+                readReceipts = await worker.run { $0.readReceipts }
+            }
+        }
+    }
+
     func loadRetention() async {
         retention = await worker.run { $0.retention }
     }
@@ -1603,7 +1664,10 @@ final class AppState: ObservableObject {
     // MARK: Locking (D-047)
 
     /// Whether the lock screen covers everything.
-    @Published private(set) var isLocked = false
+    @Published private(set) var isLocked = false {
+        // Whatever was behind the lock screen is seen only now.
+        didSet { if oldValue && !isLocked { markVisibleConversationRead() } }
+    }
     /// What the app does after the duress PIN: start again, empty.
     var onDuress: (() -> Void)?
     /// Restores a recovery file over this fresh Void (`AppStateBox.restore`).
@@ -1974,7 +2038,7 @@ final class AppState: ObservableObject {
         }
         // Every call, voice too: a voice call gets pictures the moment either
         // end turns a camera on (D-041).
-        audio.afterReceive = { [videoSlot] in videoSlot.video?.drainRemote() }
+        audio.afterReceive = { [videoSlot] media in videoSlot.video?.drainRemote(from: media) }
         do {
             // A video call is held at arm's length: loudspeaker. A voice call
             // starts at the ear, with a button to change it.
@@ -2024,6 +2088,14 @@ final class AppState: ObservableObject {
                     }
                 }
                 ticks += 1
+                // Host of a group video call: show the one speaking (D-053).
+                if !self.extraLegs.isEmpty, let video = self.callVideo {
+                    video.setSpeaker(audio.loudestLeg)
+                }
+                if ticks % 4 == 0, self.activeCall?.role == .caller {
+                    let room = await self.worker.run { $0.callRoom }
+                    if room != self.callRoom { self.callRoom = room }
+                }
                 if let media = self.callMedia {
                     let can = media.isVideo || media.peerCanSwitch
                     if can != self.canTurnOnVideo { self.canTurnOnVideo = can }
@@ -2049,6 +2121,10 @@ final class AppState: ObservableObject {
     /// Turn the camera on or off during a video call. The other end is told,
     /// and the stream stays the same size on the wire either way.
     func toggleCamera() {
+        if activeCall?.group == true, !sendingVideo {
+            show(notice: "Video can't be turned on during a group call.")
+            return
+        }
         if sendingVideo, let video = callVideo {
             video.setCamera(on: !video.isCameraOn)
             isCameraOn = video.isCameraOn
@@ -2108,6 +2184,7 @@ final class AppState: ObservableObject {
     /// reads as one. A stall is what "dropped" means.
     private func mediaDropped(callId: Data, connectionClosed: Bool) {
         guard activeCall?.callId == callId else { return }
+        if firstPersonLeft() { return }
         if connectionClosed {
             endCall(reason: .hungUp, summary: "Call ended.")
         } else {
@@ -2117,16 +2194,25 @@ final class AppState: ObservableObject {
 
     private func handle(_ event: CallEvent) {
         switch event {
-        case .incoming(let fingerprint, let callId, _, _, let video):
+        case .incoming(let fingerprint, let callId, _, _, let video, let group):
             // The engine already answers a second offer "busy"; this is the
             // UI's own guard on the same rule.
             guard activeCall == nil else { break }
             isCallMinimized = false
             activeCall = CallSession(
-                fingerprint: fingerprint, callId: callId, role: .callee, phase: .incoming, video: video)
-            Ringer.shared.start()
-            if UIApplication.shared.applicationState != .active {
-                Notifier.shared.incomingCall(from: name(of: fingerprint), conversation: fingerprint, video: video)
+                fingerprint: fingerprint, callId: callId, role: .callee, phase: .incoming, video: video,
+                group: group)
+            if UIApplication.shared.applicationState != .active || PushCenter.shared.isRinging {
+                // Away from Void, or already rung by a push: the system's
+                // call screen rings, on the lock screen too (D-052).
+                let shown = NotificationContent.current == .generic ? nil : name(of: fingerprint)
+                PushCenter.shared.reportIncoming(name: shown, video: video, callId: callId)
+                if answerWhenOffered {
+                    answerWhenOffered = false
+                    requestAnswer()
+                }
+            } else {
+                Ringer.shared.start()
             }
         case .answered(_, let callId):
             // Usually the callee's media got here first and the call is already
@@ -2134,15 +2220,48 @@ final class AppState: ObservableObject {
             guard var call = activeCall, call.callId == callId, call.phase == .ringing else { break }
             call.phase = .connecting
             activeCall = call
-        case .ended(_, let callId, let reason):
+        case .ended(let fingerprint, let callId, let reason):
+            if let leg = extraLegs[fingerprint], leg.callId == callId {
+                dropLeg(fingerprint, endInEngine: false, notice: "\(name(of: fingerprint)) left the call.")
+                break
+            }
             guard activeCall?.callId == callId else { break }
+            if firstPersonLeft() { break }
             finishCall(summary: Self.plainLanguage(for: reason))
+        case .roster(_, let callId, let members):
+            guard var call = activeCall, call.callId == callId else { break }
+            call.group = true
+            call.others = members.map { member in
+                let known = knownName(member.fingerprint)
+                let name = known ?? (member.name.isEmpty ? "Someone" : member.name)
+                return CallParticipant(fingerprint: member.fingerprint, name: name, connected: true)
+            }
+            activeCall = call
         case .missed(let fingerprint, _):
             show(notice: "Missed call from \(name(of: fingerprint)).")
             if UIApplication.shared.applicationState != .active {
                 Notifier.shared.missedCall(from: name(of: fingerprint), conversation: fingerprint)
             }
         }
+    }
+
+    /// Answered on the system's call screen. The call disclosure is still
+    /// shown, in Void, before anything connects: answering there is how the
+    /// user gets to it. If the offer has not been read yet — Void was closed
+    /// when the push rang — it is shown once it has.
+    private func answeredOnCallScreen() {
+        if let call = activeCall, call.phase == .incoming {
+            requestAnswer()
+        } else if activeCall == nil {
+            answerWhenOffered = true
+        }
+    }
+
+    /// Declined or hung up on the system's call screen.
+    private func endedOnCallScreen() {
+        answerWhenOffered = false
+        guard activeCall != nil else { return }
+        hangUp()
     }
 
     /// Plain language, per FR-UI-03. No status codes shown to a person.
@@ -2167,9 +2286,166 @@ final class AppState: ObservableObject {
     /// whether or not the signal gets out.
     private func endCall(reason: CallEndReason, summary: String) {
         guard let call = activeCall else { return }
-        let fingerprint = call.fingerprint
-        Task { _ = try? await worker.attempt { try $0.endCall(with: fingerprint, reason: reason) } }
+        let fingerprints = [call.fingerprint] + Array(extraLegs.keys)
+        Task {
+            for fingerprint in fingerprints {
+                _ = try? await worker.attempt { try $0.endCall(with: fingerprint, reason: reason) }
+            }
+        }
         finishCall(summary: summary)
+    }
+
+    // MARK: Group calls (D-053)
+
+    /// Whether the call screen offers adding someone: this end placed the
+    /// call, it is connected, and there is room. A call that started as a
+    /// voice call and turned video on (D-041) cannot become a group call.
+    var canAddToCall: Bool {
+        guard let call = activeCall, call.role == .caller, call.phase == .active else { return false }
+        return callRoom > 0 && (call.video || !(sendingVideo || receivingVideo))
+    }
+
+    /// Contacts who could be added to the call now.
+    var addableToCall: [ConversationSummary] {
+        guard let call = activeCall else { return [] }
+        let on = Set([call.fingerprint] + call.others.map(\.fingerprint))
+        return conversations.filter { !$0.isGroup && !on.contains($0.id) }
+    }
+
+    /// Host: ring someone else into the call. Their leg gets its own onion
+    /// service and media secret, like any call.
+    func addToCall(_ fingerprint: Data) {
+        showingAddToCall = false
+        guard canAddToCall, let call = activeCall, extraLegs[fingerprint] == nil,
+            fingerprint != call.fingerprint
+        else { return }
+        guard let tor else {
+            lastError = "Void isn't connected yet. Calls need the network."
+            return
+        }
+        activeCall?.group = true
+        activeCall?.others.append(CallParticipant(fingerprint: fingerprint, name: name(of: fingerprint), connected: false))
+        extraLegs[fingerprint] = ExtraLeg()
+        let video = call.video
+        let worker = self.worker
+        CoreThread.detach(name: "app.void.call-publish", qos: .userInitiated) { [weak self] in
+            let host = CallHost(tor: tor, keyDirectory: AppDirectories.callKeys())
+            Task { @MainActor in
+                guard let self, self.extraLegs[fingerprint] != nil else {
+                    host?.cancel()
+                    return
+                }
+                guard let host else {
+                    self.dropLeg(fingerprint, endInEngine: false, notice: "Couldn't set up a connection to add them.")
+                    return
+                }
+                self.extraLegs[fingerprint]?.host = host
+                do {
+                    let placed = try await worker.attempt {
+                        try $0.addToCall(
+                            fingerprint, address: host.address, port: VoidCore.callPort, now: Clock.nowSeconds)
+                    }
+                    guard self.extraLegs[fingerprint] != nil else {
+                        _ = try? await worker.attempt { try $0.endCall(with: fingerprint, reason: .hungUp) }
+                        return
+                    }
+                    self.extraLegs[fingerprint]?.callId = placed.callId
+                    self.callRoom = await worker.run { $0.callRoom }
+                    CoreThread.detach(name: "app.void.call-accept", qos: .userInitiated) { [weak self] in
+                        let media = host.accept(mediaSecret: placed.mediaSecret, callId: placed.callId, video: video)
+                        Task { @MainActor in self?.legConnected(fingerprint, media: media) }
+                    }
+                } catch VoidError.tooLarge {
+                    self.dropLeg(fingerprint, endInEngine: false, notice: "The call is full.")
+                } catch {
+                    self.dropLeg(fingerprint, endInEngine: false, notice: "Couldn't add them. \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    /// Host: someone added has dialled in. Their audio joins the mix.
+    private func legConnected(_ fingerprint: Data, media: CallMedia?) {
+        guard extraLegs[fingerprint] != nil, let audio = callAudio else {
+            media?.close()
+            return
+        }
+        guard let media else {
+            dropLeg(fingerprint, endInEngine: true, notice: "\(name(of: fingerprint)) didn't answer.")
+            return
+        }
+        extraLegs[fingerprint]?.media = media
+        do {
+            let id = try audio.addLeg(
+                media,
+                onConnected: { [weak self] in
+                    Task { @MainActor in self?.legHeard(fingerprint) }
+                },
+                onDropped: { [weak self] _ in
+                    Task { @MainActor in self?.legLeft(fingerprint) }
+                })
+            extraLegs[fingerprint]?.audioLeg = id
+        } catch {
+            dropLeg(fingerprint, endInEngine: true, notice: "Couldn't add them.")
+            return
+        }
+        callVideo?.addLeg(media)
+    }
+
+    private func legHeard(_ fingerprint: Data) {
+        guard extraLegs[fingerprint] != nil else { return }
+        if let index = activeCall?.others.firstIndex(where: { $0.fingerprint == fingerprint }) {
+            activeCall?.others[index].connected = true
+        }
+        Task { _ = await worker.run { $0.markCallConnected(fingerprint) } }
+    }
+
+    /// A leg's media ended: theirs, or the first person's if they were promoted.
+    private func legLeft(_ fingerprint: Data) {
+        if extraLegs[fingerprint] != nil {
+            dropLeg(fingerprint, endInEngine: true, notice: "\(name(of: fingerprint)) left the call.")
+        } else if activeCall?.fingerprint == fingerprint {
+            if !firstPersonLeft() { endCall(reason: .hungUp, summary: "Call ended.") }
+        }
+    }
+
+    /// Host: take someone off the call.
+    private func dropLeg(_ fingerprint: Data, endInEngine: Bool, notice: String) {
+        guard let leg = extraLegs.removeValue(forKey: fingerprint) else { return }
+        if let id = leg.audioLeg { callAudio?.removeLeg(id) }
+        if let media = leg.media {
+            callVideo?.removeLeg(media)
+            media.close()
+        }
+        leg.host?.cancel()
+        activeCall?.others.removeAll { $0.fingerprint == fingerprint }
+        if endInEngine {
+            Task { _ = try? await worker.attempt { try $0.endCall(with: fingerprint, reason: .hungUp) } }
+        }
+        show(notice: notice)
+        Task { self.callRoom = await worker.run { $0.callRoom } }
+    }
+
+    /// Host: the first person called has gone, but others are still on. The
+    /// call goes on, with one of them in their place. False when there is
+    /// nobody else, and the call is over.
+    private func firstPersonLeft() -> Bool {
+        guard var call = activeCall, call.role == .caller,
+            let (next, leg) = extraLegs.first(where: { $0.value.media != nil })
+        else { return false }
+        let gone = call.fingerprint
+        Task { _ = try? await worker.attempt { try $0.endCall(with: gone, reason: .hungUp) } }
+        extraLegs.removeValue(forKey: next)
+        callHost?.cancel()
+        callHost = leg.host
+        callMedia = leg.media
+        call = CallSession(
+            fingerprint: next, callId: leg.callId, role: .caller, phase: .active, video: call.video,
+            connectedAt: call.connectedAt, group: true,
+            others: call.others.filter { $0.fingerprint != next })
+        activeCall = call
+        show(notice: "\(name(of: gone)) left the call.")
+        return true
     }
 
     /// Tear down local call state. Always safe to call twice.
@@ -2178,6 +2454,8 @@ final class AppState: ObservableObject {
         statsTask = nil
         Ringer.shared.stop()
         Notifier.shared.clearCall()
+        PushCenter.shared.endCall()
+        answerWhenOffered = false
         videoSlot.video = nil
         callVideo?.stop()
         callVideo = nil
@@ -2192,6 +2470,13 @@ final class AppState: ObservableObject {
         callAudio = nil
         callHost?.cancel()
         callHost = nil
+        for leg in extraLegs.values {
+            leg.host?.cancel()
+            leg.media?.close()
+        }
+        extraLegs.removeAll()
+        callRoom = 0
+        showingAddToCall = false
         activeCall = nil
         show(notice: summary)
     }

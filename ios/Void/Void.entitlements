@@ -7,5 +7,9 @@
 	     unlock" — the weaker default every other class implies. -->
 	<key>com.apple.developer.default-data-protection</key>
 	<string>NSFileProtectionComplete</string>
+	<!-- D-052: pushes through Apple, which say only "New message" or ring
+	     a call. Archiving for TestFlight signs this as production. -->
+	<key>aps-environment</key>
+	<string>development</string>
 </dict>
 </plist>

@@ -106,6 +106,13 @@ class MainActivity : ComponentActivity() {
             val callShown = ready != null &&
                 ((ready.activeCall != null && !ready.isCallMinimized) || ready.pendingDisclosure != null)
             val lightIcons = dark || callShown
+            // A call shows over the lock screen and wakes it, and only a call:
+            // once it is over or tucked away, Void goes back behind the lock
+            // screen, so no chat is ever shown on it (D-052).
+            LaunchedEffect(callShown) {
+                setShowWhenLocked(callShown)
+                setTurnScreenOn(callShown)
+            }
             LaunchedEffect(lightIcons) {
                 enableEdgeToEdge(
                     statusBarStyle = if (lightIcons) {
@@ -263,6 +270,12 @@ private fun handleIntent(state: AppState, nav: Navigator, intent: Intent) {
         state.showingNewContact = true
         return
     }
+    // Answer, from the incoming-call notification: the disclosure, then the call.
+    if (intent.action == Notifier.ACTION_ANSWER) {
+        state.requestAnswer()
+        return
+    }
+    if (intent.action == Notifier.ACTION_SHOW_CALL) return
     intent.getStringExtra(Notifier.EXTRA_CONVERSATION)?.let { key ->
         nav.clear()
         state.openFromNotification(key)
