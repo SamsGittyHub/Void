@@ -16,7 +16,9 @@ final class AppLockUITests: XCTestCase {
 
     func testTheDuressPinOpensVoidEmpty() {
         let app = XCUIApplication()
-        app.launchArguments += ["-uiTestsSkipOnboarding"]
+        // Not a test of the screen shield (D-051): on iOS 18 XCTest cannot
+        // scroll to an element inside the shielded layer, so it is lifted.
+        app.launchArguments += ["-uiTestsSkipOnboarding", "-uiTestsAllowScreenshots"]
         app.launch()
         XCTAssertTrue(app.buttons["Add contact"].waitForExistence(timeout: 30), "Void never opened")
 

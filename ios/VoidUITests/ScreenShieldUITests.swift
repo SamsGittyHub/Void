@@ -16,10 +16,10 @@ final class ScreenShieldUITests: XCTestCase {
         let addContact = app.buttons["Add contact"]
         XCTAssertTrue(addContact.waitForExistence(timeout: 20))
         // A sheet too: presentations must be covered as well as the root.
-        addContact.tap()
+        tapByPosition(addContact, in: app)
         let create = app.buttons["createInviteButton"]
         XCTAssertTrue(create.waitForExistence(timeout: 5))
-        create.tap()
+        tapByPosition(create, in: app)
         XCTAssertTrue(app.descendants(matching: .any)["inviteQRCode"].waitForExistence(timeout: 10))
 
         let shot = XCUIScreen.main.screenshot()
@@ -30,6 +30,16 @@ final class ScreenShieldUITests: XCTestCase {
 
         let distinct = try XCTUnwrap(Self.distinctColours(shot.image, ignoringTop: 0.07))
         XCTAssertLessThanOrEqual(distinct, 1, "the screenshot shows Void's content")
+    }
+
+    /// Tap where `element` is on screen. `element.tap()` first asks
+    /// accessibility to scroll it into view, which iOS 18 refuses for
+    /// anything inside the shielded layer; a tap at a point does not ask.
+    private func tapByPosition(_ element: XCUIElement, in app: XCUIApplication) {
+        let frame = element.frame
+        app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: frame.midX, dy: frame.midY))
+            .tap()
     }
 
     /// How many distinct colours a grid of samples finds below the status bar.
