@@ -61,9 +61,9 @@ impl Apns {
             std::env::var("VOID_APNS_KEY_FILE"),
         ) {
             (Ok(pem), _) if !pem.trim().is_empty() => {
-                // Railway and shells sometimes hand a multi-line value over
-                // with literal "\n"s.
-                write_private_key(&pem.replace("\\n", "\n"))?
+                // Pasted into a dashboard, a multi-line key often arrives on
+                // one line — spaces or literal "\n"s where the breaks were.
+                write_private_key(&normalize_pem(&pem))?
             }
             (_, Ok(path)) if !path.trim().is_empty() => PathBuf::from(path.trim()),
             _ => return Ok(None),
@@ -277,6 +277,30 @@ fn der_to_raw(der: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Rebuild a PEM private key that lost its line breaks (or gained quotes,
+/// `\r`s or literal `\n`s) on the way into an environment variable. A bare
+/// base64 body without the BEGIN/END lines is accepted too.
+fn normalize_pem(raw: &str) -> String {
+    const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+    const END: &str = "-----END PRIVATE KEY-----";
+    let text = raw.replace("\\n", "\n");
+    let text = text.trim().trim_matches(|c| c == '"' || c == '\'');
+    let body = match (text.find(BEGIN), text.find(END)) {
+        (Some(b), Some(e)) if b + BEGIN.len() <= e => &text[b + BEGIN.len()..e],
+        _ => text,
+    };
+    let body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut out = String::from(BEGIN);
+    out.push('\n');
+    for line in body.as_bytes().chunks(64) {
+        out.push_str(&String::from_utf8_lossy(line));
+        out.push('\n');
+    }
+    out.push_str(END);
+    out.push('\n');
+    out
+}
+
 /// Put a key from the environment in a file `openssl` can read and no one
 /// else can.
 fn write_private_key(pem: &str) -> Result<PathBuf, String> {
@@ -326,6 +350,23 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_that_lost_its_line_breaks_is_rebuilt() {
+        // Not a real key: only the shape matters here.
+        let body = "QUJD".repeat(30);
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n{}\n-----END PRIVATE KEY-----\n",
+            &body[..64],
+            &body[64..]
+        );
+        assert_eq!(normalize_pem(&pem), pem);
+        assert_eq!(normalize_pem(&pem.replace('\n', " ")), pem);
+        assert_eq!(normalize_pem(&pem.replace('\n', "\\n")), pem);
+        assert_eq!(normalize_pem(&pem.replace('\n', "\r\n")), pem);
+        assert_eq!(normalize_pem(&format!("\"{}\"", pem.trim())), pem);
+        assert_eq!(normalize_pem(&body), pem);
+    }
 
     #[test]
     fn base64url_matches_the_rfc_vectors_without_padding() {
