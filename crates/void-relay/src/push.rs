@@ -208,6 +208,7 @@ mod tests {
             alert_token: vec![token; 32],
             voip_token: vec![token ^ 0xFF; 32],
             queues: queues.iter().map(|q| [*q; 16]).collect(),
+            claims: Vec::new(),
         }
     }
 

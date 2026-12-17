@@ -632,7 +632,17 @@ impl Engine {
         let record = Record::dummy().map_err(|_| ClientError::Protocol)?;
         let deposit =
             envelope::seal(&queue.deposit_key(), &record).map_err(|_| ClientError::Protocol)?;
-        let frame = Frame::new(FrameType::Deposit, deposit.encode());
+        // D-052: some cover carries a wake hint as a real message or call
+        // would, so a hint does not mark a deposit as real. Cover mailboxes
+        // are never registered for push, so nothing is woken.
+        let frame = match cover_wake()? {
+            Some(kind) => {
+                let mut body = vec![kind.to_byte()];
+                body.extend_from_slice(&deposit.encode());
+                Frame::new(FrameType::DepositWake, body)
+            }
+            None => Frame::new(FrameType::Deposit, deposit.encode()),
+        };
         match self.transport.exchange(&frame) {
             // A refusal (a full or rate-limited mailbox) costs nothing: it
             // was cover.
@@ -680,8 +690,51 @@ impl Engine {
     }
 }
 
+/// One cover deposit in this many carries a message wake hint (D-052): at
+/// one deposit a second, a few hundred an hour — far more than anyone sends,
+/// so most hinted deposits the relay sees are cover.
+pub(super) const COVER_MESSAGE_HINT_ONE_IN: u64 = 12;
+
+/// One cover deposit in this many carries a call wake hint: several an hour,
+/// more than anyone places calls.
+pub(super) const COVER_CALL_HINT_ONE_IN: u64 = 600;
+
+/// The wake hint, if any, for one cover deposit.
+fn cover_wake() -> ClientResult<Option<void_proto::push::WakeKind>> {
+    use void_proto::push::WakeKind;
+    let roll = rand::below(COVER_MESSAGE_HINT_ONE_IN * COVER_CALL_HINT_ONE_IN)
+        .map_err(|_| ClientError::Entropy)?;
+    Ok(if roll % COVER_CALL_HINT_ONE_IN == 0 {
+        Some(WakeKind::Call)
+    } else if roll % COVER_MESSAGE_HINT_ONE_IN == 0 {
+        Some(WakeKind::Message)
+    } else {
+        None
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_share_of_cover_carries_each_wake_hint() {
+        use void_proto::push::WakeKind;
+        let (mut message, mut call) = (0u32, 0u32);
+        let n = 120_000u32;
+        for _ in 0..n {
+            match super::cover_wake().unwrap() {
+                Some(WakeKind::Message) => message += 1,
+                Some(WakeKind::Call) => call += 1,
+                None => {}
+            }
+        }
+        // Expected 1 in 12 and 1 in 600: about 10,000 and 200.
+        assert!(
+            (8_500..11_500).contains(&message),
+            "message hints: {message}"
+        );
+        assert!((120..300).contains(&call), "call hints: {call}");
+    }
+
     use super::*;
 
     #[test]

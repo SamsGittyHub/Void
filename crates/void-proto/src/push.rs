@@ -21,9 +21,11 @@
 //! or "a call".
 //!
 //! ```text
-//! Registration = u8(version = 1) || u8(flags)
+//! Registration = u8(version = 2) || u8(flags)
 //!              || bytes16(alert_token) || bytes16(voip_token)
-//!              || u8(n) || n × raw(queue_id : 16)
+//!              || u8(n) || n × (raw(retrieval_public : 32) || raw(proof : 64))
+//! proof        = Ed25519-Sign(queue's retrieval key,
+//!                  "void/v1/push/claim" || bytes16(alert_token) || bytes16(voip_token))
 //! flags        = 0x01 production APNs (else sandbox)
 //!              | 0x02 replace: forget every mailbox this alert token had
 //!
@@ -32,15 +34,23 @@
 //!
 //! A registration too long for one frame goes as several: the first with
 //! *replace*, the rest adding to it.
+//!
+//! Each mailbox is *claimed*: its retrieval public key, from which the relay
+//! recomputes its id (as for a collection, PROTOCOL §4.2), and a signature
+//! over the tokens with its retrieval key. So only a mailbox's owner can ask
+//! to be woken for it — a contact, who knows the address because they
+//! deposit there, cannot move it to their own phone — and a claim made for
+//! one phone's tokens is no use with another's.
 
 use alloc::vec::Vec;
 
-use crate::queue::QueueId;
+use crate::queue::{verify_push_claim, QueueId, QueueSecret};
 use crate::wire::{Reader, Writer};
 use crate::{ProtoError, Result};
 
 /// The most mailboxes in one registration frame.
-pub const MAX_QUEUES_PER_REGISTRATION: usize = 96;
+/// Each is 96 bytes, and two 200-byte tokens must fit beside them in 2,040.
+pub const MAX_QUEUES_PER_REGISTRATION: usize = 16;
 
 /// The longest push token accepted (APNs tokens are 32 bytes today).
 pub const MAX_TOKEN_LEN: usize = 200;
@@ -100,15 +110,34 @@ pub struct PushRegistration {
     pub alert_token: Vec<u8>,
     /// The token for VoIP pushes, which ring through CallKit. May be empty.
     pub voip_token: Vec<u8>,
-    /// Mailboxes to wake this phone for.
+    /// Mailboxes to wake this phone for: what [`PushRegistration::decode`]
+    /// verified `claims` to prove. Not encoded; derived from the claims.
     pub queues: Vec<QueueId>,
+    /// Each mailbox's claim. What is encoded.
+    pub claims: Vec<QueueClaim>,
+}
+
+/// Proof that a registration's maker owns one mailbox.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct QueueClaim {
+    /// The mailbox's retrieval public key; its id is derived from it.
+    pub retrieval_public: [u8; 32],
+    /// A signature over the tokens with the mailbox's retrieval key.
+    pub proof: [u8; 64],
+}
+
+/// What a claim signs: both tokens, so it cannot be moved to another phone.
+fn claim_binding(alert_token: &[u8], voip_token: &[u8]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.bytes16(alert_token).bytes16(voip_token);
+    w.finish()
 }
 
 impl PushRegistration {
     /// Encode.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let queues = &self.queues[..self.queues.len().min(MAX_QUEUES_PER_REGISTRATION)];
+        let claims = &self.claims[..self.claims.len().min(MAX_QUEUES_PER_REGISTRATION)];
         let mut flags = 0u8;
         if self.production {
             flags |= FLAG_PRODUCTION;
@@ -117,21 +146,22 @@ impl PushRegistration {
             flags |= FLAG_REPLACE;
         }
         let mut w = Writer::new();
-        w.u8(1)
+        w.u8(2)
             .u8(flags)
             .bytes16(&self.alert_token)
             .bytes16(&self.voip_token)
-            .u8(queues.len() as u8);
-        for q in queues {
-            w.raw(q);
+            .u8(claims.len() as u8);
+        for c in claims {
+            w.raw(&c.retrieval_public).raw(&c.proof);
         }
         w.finish()
     }
 
-    /// Decode; refuses unknown versions and flags, empty or oversized tokens.
+    /// Decode and verify; refuses unknown versions and flags, empty or
+    /// oversized tokens, and any claim that does not verify.
     pub fn decode(bytes: &[u8]) -> Result<PushRegistration> {
         let mut r = Reader::new(bytes);
-        if r.u8()? != 1 {
+        if r.u8()? != 2 {
             return Err(ProtoError::Malformed);
         }
         let flags = r.u8()?;
@@ -150,9 +180,18 @@ impl PushRegistration {
         if n > MAX_QUEUES_PER_REGISTRATION {
             return Err(ProtoError::Malformed);
         }
+        let binding = claim_binding(&alert_token, &voip_token);
         let mut queues = Vec::with_capacity(n);
+        let mut claims = Vec::with_capacity(n);
         for _ in 0..n {
-            queues.push(r.array::<16>()?);
+            let claim = QueueClaim {
+                retrieval_public: r.array::<32>()?,
+                proof: r.array::<64>()?,
+            };
+            let id = verify_push_claim(&claim.retrieval_public, &binding, &claim.proof)
+                .ok_or(ProtoError::Malformed)?;
+            queues.push(id);
+            claims.push(claim);
         }
         r.finish()?;
         Ok(PushRegistration {
@@ -161,18 +200,20 @@ impl PushRegistration {
             alert_token,
             voip_token,
             queues,
+            claims,
         })
     }
 
     /// A phone's whole registration, as frames: the first replaces, the rest
-    /// add.
+    /// add. Each mailbox is claimed with its own retrieval key.
     #[must_use]
     pub fn frames(
         production: bool,
         alert_token: &[u8],
         voip_token: &[u8],
-        queues: &[QueueId],
+        queues: &[QueueSecret],
     ) -> Vec<PushRegistration> {
+        let binding = claim_binding(alert_token, voip_token);
         let mut out: Vec<PushRegistration> = queues
             .chunks(MAX_QUEUES_PER_REGISTRATION)
             .map(|c| PushRegistration {
@@ -180,7 +221,14 @@ impl PushRegistration {
                 replace: false,
                 alert_token: alert_token.to_vec(),
                 voip_token: voip_token.to_vec(),
-                queues: c.to_vec(),
+                queues: c.iter().map(QueueSecret::queue_id).collect(),
+                claims: c
+                    .iter()
+                    .map(|q| QueueClaim {
+                        retrieval_public: q.retrieval_public(),
+                        proof: q.prove_push_claim(&binding),
+                    })
+                    .collect(),
             })
             .collect();
         if out.is_empty() {
@@ -190,6 +238,7 @@ impl PushRegistration {
                 alert_token: alert_token.to_vec(),
                 voip_token: voip_token.to_vec(),
                 queues: Vec::new(),
+                claims: Vec::new(),
             });
         }
         out[0].replace = true;
@@ -201,27 +250,37 @@ impl PushRegistration {
 mod tests {
     use super::*;
 
+    fn mailboxes(n: u8) -> Vec<QueueSecret> {
+        (0..n)
+            .map(|i| QueueSecret::from_parts([i; 32], 0))
+            .collect()
+    }
+
     #[test]
-    fn a_registration_roundtrips() {
-        let r = PushRegistration {
-            production: true,
-            replace: true,
-            alert_token: alloc::vec![1u8; 32],
-            voip_token: alloc::vec![2u8; 32],
-            queues: alloc::vec![[3u8; 16], [4u8; 16]],
-        };
-        assert_eq!(PushRegistration::decode(&r.encode()).unwrap(), r);
+    fn a_registration_roundtrips_and_names_the_mailboxes_it_claims() {
+        let boxes = mailboxes(2);
+        let r = PushRegistration::frames(true, &[1u8; 32], &[2u8; 32], &boxes).remove(0);
+        let decoded = PushRegistration::decode(&r.encode()).unwrap();
+        assert_eq!(decoded, r);
+        assert_eq!(
+            decoded.queues,
+            boxes.iter().map(QueueSecret::queue_id).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn a_long_registration_is_split_and_only_the_first_replaces() {
-        let queues: Vec<QueueId> = (0..200u8).map(|i| [i; 16]).collect();
-        let frames = PushRegistration::frames(false, &[9; 32], &[], &queues);
+        let boxes = mailboxes(40);
+        let frames = PushRegistration::frames(false, &[9; 200], &[8; 200], &boxes);
         assert_eq!(frames.len(), 3);
         assert!(frames[0].replace && !frames[1].replace && !frames[2].replace);
-        assert_eq!(frames.iter().map(|f| f.queues.len()).sum::<usize>(), 200);
+        assert_eq!(frames.iter().map(|f| f.queues.len()).sum::<usize>(), 40);
         for f in &frames {
-            assert!(f.encode().len() < 2040, "fits a relay frame");
+            assert!(
+                f.encode().len() <= 2040,
+                "fits a relay frame, longest tokens and all"
+            );
+            assert!(PushRegistration::decode(&f.encode()).is_ok());
         }
         // No mailboxes still makes one frame, which clears the old ones.
         let empty = PushRegistration::frames(false, &[9; 32], &[], &[]);
@@ -230,18 +289,40 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_is_for_one_phone_and_only_the_owner_can_make_it() {
+        let boxes = mailboxes(1);
+        let mine = PushRegistration::frames(false, &[1; 32], &[2; 32], &boxes).remove(0);
+        // Moved to another phone's tokens: refused.
+        let moved = PushRegistration {
+            alert_token: alloc::vec![7; 32],
+            ..mine.clone()
+        };
+        assert!(PushRegistration::decode(&moved.encode()).is_err());
+        let new_voip = PushRegistration {
+            voip_token: alloc::vec![7; 32],
+            ..mine.clone()
+        };
+        assert!(PushRegistration::decode(&new_voip.encode()).is_err());
+        // Someone else's key for this mailbox: it addresses another mailbox,
+        // so the claim covers only that one, never this.
+        let other = QueueSecret::from_parts([99; 32], 0);
+        let theirs = PushRegistration::frames(false, &[1; 32], &[2; 32], &[other]).remove(0);
+        let decoded = PushRegistration::decode(&theirs.encode()).unwrap();
+        assert_ne!(decoded.queues[0], boxes[0].queue_id());
+        // A forged signature: refused.
+        let mut forged = mine.clone();
+        forged.claims[0].proof[0] ^= 1;
+        assert!(PushRegistration::decode(&forged.encode()).is_err());
+    }
+
+    #[test]
     fn bad_registrations_are_refused() {
-        let good = PushRegistration {
-            production: false,
-            replace: true,
-            alert_token: alloc::vec![1u8; 32],
-            voip_token: Vec::new(),
-            queues: Vec::new(),
-        }
-        .encode();
+        let good = PushRegistration::frames(false, &[1u8; 32], &[], &[])
+            .remove(0)
+            .encode();
         let mut v = good.clone();
-        v[0] = 2;
-        assert!(PushRegistration::decode(&v).is_err(), "unknown version");
+        v[0] = 1;
+        assert!(PushRegistration::decode(&v).is_err(), "old version");
         let mut f = good.clone();
         f[1] = 0x80;
         assert!(PushRegistration::decode(&f).is_err(), "unknown flag");

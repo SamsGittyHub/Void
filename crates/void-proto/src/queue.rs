@@ -68,6 +68,26 @@ pub type QueueId = [u8; 16];
 /// mistaken for — or replayed as — a signature of anything else Void signs.
 pub const RETRIEVAL_CONTEXT: &[u8] = b"void/v1/queue/retrieve";
 
+/// Domain separator for push-registration claims (D-052): a signature that
+/// says "wake this phone for my mailbox" can never be a retrieval proof, nor
+/// the other way round.
+pub const PUSH_CLAIM_CONTEXT: &[u8] = b"void/v1/push/claim";
+
+/// Verify a push-registration claim: that whoever holds the retrieval key
+/// of the queue `retrieval_public` addresses signed `binding`. Returns that
+/// queue's id. Callable by anyone; requires no secret.
+#[must_use]
+pub fn verify_push_claim(
+    retrieval_public: &[u8; 32],
+    binding: &[u8],
+    proof: &[u8; 64],
+) -> Option<QueueId> {
+    let mut input = Vec::with_capacity(PUSH_CLAIM_CONTEXT.len() + binding.len());
+    input.extend_from_slice(PUSH_CLAIM_CONTEXT);
+    input.extend_from_slice(binding);
+    ed25519::verify(retrieval_public, &input, proof).then(|| queue_id_from_public(retrieval_public))
+}
+
 /// Compute a queue identifier from a retrieval public key.
 ///
 /// This is the function a relay runs. It takes no secret and holds no state.
@@ -240,6 +260,17 @@ impl QueueSecret {
         let mut input = Vec::with_capacity(RETRIEVAL_CONTEXT.len() + challenge.len());
         input.extend_from_slice(RETRIEVAL_CONTEXT);
         input.extend_from_slice(challenge);
+        self.retrieval_signing_key().sign(&input)
+    }
+
+    /// Claim this queue for a push registration: a signature over `binding`
+    /// (the phone's push tokens) with this queue's retrieval key, so only
+    /// the queue's owner can ask to be woken for it.
+    #[must_use]
+    pub fn prove_push_claim(&self, binding: &[u8]) -> [u8; 64] {
+        let mut input = Vec::with_capacity(PUSH_CLAIM_CONTEXT.len() + binding.len());
+        input.extend_from_slice(PUSH_CLAIM_CONTEXT);
+        input.extend_from_slice(binding);
         self.retrieval_signing_key().sign(&input)
     }
 

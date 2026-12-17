@@ -353,7 +353,11 @@ impl Relay {
     /// wake it for. The one piece of linkage the relay holds; see
     /// [`crate::push`].
     fn handle_wake_register(&self, request: &Frame, now: u64) -> RelayResult<Frame> {
-        let reg = PushRegistration::decode(&request.body).map_err(|_| RelayError::Malformed)?;
+        // A claim that does not verify (D-052) is refused like anything
+        // else the relay will not do: no reason given.
+        let Ok(reg) = PushRegistration::decode(&request.body) else {
+            return Ok(Frame::new(FrameType::Refuse, Vec::new()));
+        };
         let mut registry = self.registrations.lock().map_err(|_| RelayError::Io)?;
         for gone in self.push.gone() {
             registry.forget(&gone);
@@ -965,14 +969,17 @@ mod tests {
             last_kind: Mutex::new(None),
         });
         let r = Relay::new(Config::default(), Box::new(Arc::clone(&push)));
-        let q = [1u8; 16];
-        let reg = PushRegistration {
-            production: false,
-            replace: true,
-            alert_token: vec![5u8; 32],
-            voip_token: vec![6u8; 32],
-            queues: vec![q],
-        };
+        let mailbox = void_proto::queue::QueueSecret::from_parts([7u8; 32], 0);
+        let q = mailbox.queue_id();
+        let reg = PushRegistration::frames(false, &[5u8; 32], &[6u8; 32], &[mailbox]).remove(0);
+        // A claim that does not verify is refused, and registers nothing.
+        let mut forged = reg.clone();
+        forged.claims[0].proof[5] ^= 1;
+        let refused = r
+            .handle(&Frame::new(FrameType::WakeRegister, forged.encode()), 0)
+            .unwrap();
+        assert_eq!(refused.kind, FrameType::Refuse);
+        assert_eq!(r.push_registrations(), 0);
         let ack = r
             .handle(&Frame::new(FrameType::WakeRegister, reg.encode()), 0)
             .unwrap();

@@ -13,7 +13,10 @@ RUN cargo build --release --locked -p void-cli --bin void-relayd
 FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tor ca-certificates curl openssl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home --shell /usr/sbin/nologin void
+# The entrypoint starts as root only to hand /data to the two users that run
+# things: Tor as debian-tor (made by the tor package), the relay as void.
 COPY --from=build /src/target/release/void-relayd /usr/local/bin/void-relayd
 COPY deploy/relay/entrypoint.sh /usr/local/bin/void-relay-entrypoint
 RUN chmod 0755 /usr/local/bin/void-relay-entrypoint

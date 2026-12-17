@@ -219,3 +219,28 @@ fn a_new_contact_renews_the_registration() {
     deliver(&mut ada, &mut bea, &bea_fp, "new friend", &mut t);
     assert_eq!(pushes.take(), vec![(vec![0xC1; 32], WakeKind::Message)]);
 }
+
+#[test]
+fn cover_wakes_nobody_even_with_a_hint() {
+    let pushes = Pushes::default();
+    let relay = relay(&pushes);
+    let clock = Arc::new(Mutex::new(1_000_000u64));
+    let mut ada = persisted(&relay, &clock, 31);
+    let mut bea = persisted(&relay, &clock, 32);
+    let mut t = 1_000_000_000u64;
+    connect(&mut ada, &mut bea, &mut t).unwrap();
+    bea.set_push_tokens(&[0xD1; 32], &[0xD2; 32], false);
+    ada.set_push_tokens(&[0xA1; 32], &[0xA2; 32], false);
+    let _ = bea.tick(t);
+    let _ = ada.tick(t);
+    assert_eq!(relay.push_registrations(), 2);
+    pushes.take();
+    // Some 600 cover deposits each, nothing to say: about 50 carry a hint
+    // each, into cover mailboxes no phone registers.
+    for _ in 0..600 {
+        let _ = ada.tick(t);
+        let _ = bea.tick(t);
+        t += PAD_INTERVAL_MS;
+    }
+    assert!(pushes.take().is_empty(), "cover woke a phone");
+}

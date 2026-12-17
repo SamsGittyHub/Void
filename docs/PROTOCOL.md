@@ -660,12 +660,22 @@ connected in a foreground service instead.
 **Registration** (frame 9, `WakeRegister`, answered with Ack or Refuse):
 
 ```
-PushRegistration = u8(version = 1) || u8(flags)
+PushRegistration = u8(version = 2) || u8(flags)
                  || bytes16(alert_token) || bytes16(voip_token)
-                 || u8(n) || n × raw(queue_id : 16)          -- n ≤ 96
+                 || u8(n) || n × Claim                       -- n ≤ 16
+Claim            = raw(retrieval_public : 32) || raw(proof : 64)
+proof            = Ed25519-Sign(queue retrieval key, "void/v1/push/claim"
+                     || bytes16(alert_token) || bytes16(voip_token))
 flags            = 0x01 production APNs (else sandbox)
                  | 0x02 replace: forget every queue this alert token had
 ```
+
+Each queue is **claimed**, as it is collected (§4.2): the relay recomputes
+its id from `retrieval_public` and verifies the signature, and refuses the
+whole frame if any claim fails. So only a queue's owner can have a phone
+woken for it — a contact, who knows the queue's id because they deposit
+there, cannot move it to their own phone — and a claim signed for one
+phone's tokens is refused with another's. The relay still stores no key.
 
 A phone registers every queue it reads for the next `REGISTER_DAYS_AHEAD` (7)
 days — each contact's day mailboxes (§4.4), standbys, and its invitations'
@@ -678,8 +688,11 @@ empty, the VoIP token may be.
 
 **Wake hints** (frame 15, `DepositWake`): a deposit worth telling the reader
 about goes as `u8(kind) || Deposit`, `kind` 1 for a message and 2 for a call
-offer; anything else — receipts, confirmations, profile pictures, call
-answers and ends, cover — goes as a plain `Deposit` and wakes nobody. The
+offer; receipts, confirmations, profile pictures, call answers and ends go
+as a plain `Deposit` and wake nobody. **Cover carries hints too:** one cover
+deposit in 12 is sent with `kind` 1 and one in 600 with `kind` 2, into the
+client's own cover mailboxes, which are never registered — so a hint does
+not mark a deposit as real, and nobody is woken by cover. The
 relay stores the deposit exactly as for frame 1. If its queue is registered,
 it pushes:
 
@@ -693,7 +706,8 @@ decrypts what arrived over Tor, as always.
 
 **What this costs.** The relay learns which queues belong to one phone for a
 week ahead, undoing for registered phones the unlinkability §4.4 otherwise
-gives, and which deposits are messages and calls rather than cover. Apple
+gives. A hinted deposit into a *registered* queue is a real message or call;
+anywhere else, a hint is as likely cover. Apple
 learns when the phone is woken. Push is on for every iPhone (the owner's
 decision, D-052); the app's notification settings say what it costs.
 

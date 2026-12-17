@@ -608,17 +608,22 @@ mod tests {
         let with = PinVerifier::new(b"1234", Some(b"9999"), b"saltsaltsalt", weak()).unwrap();
         let without = PinVerifier::new(b"1234", None, b"saltsaltsalt", weak()).unwrap();
 
-        let t0 = std::time::Instant::now();
-        for _ in 0..20 {
-            let _ = with.check(b"0000").unwrap();
+        // Interleaved rounds, and the fastest of each: a shared CI runner
+        // stalls at random, and a stall in one batch alone once read as a
+        // 2.2x difference. The fastest round is the work, without the noise.
+        let time = |v: &PinVerifier| {
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                let _ = v.check(b"0000").unwrap();
+            }
+            t.elapsed()
+        };
+        let (mut with_time, mut without_time) =
+            (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..7 {
+            with_time = with_time.min(time(&with));
+            without_time = without_time.min(time(&without));
         }
-        let with_time = t0.elapsed();
-
-        let t1 = std::time::Instant::now();
-        for _ in 0..20 {
-            let _ = without.check(b"0000").unwrap();
-        }
-        let without_time = t1.elapsed();
 
         let ratio = with_time.as_secs_f64() / without_time.as_secs_f64().max(1e-9);
         assert!(

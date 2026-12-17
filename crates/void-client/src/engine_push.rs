@@ -11,7 +11,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use void_proto::push::{PushRegistration, REGISTER_DAYS_AHEAD};
-use void_proto::queue::{epoch_of, QueueId};
+use void_proto::queue::{epoch_of, QueueSecret};
 use void_relay::protocol::{Frame, FrameType};
 
 use super::Engine;
@@ -105,26 +105,27 @@ impl Engine {
         }
     }
 
-    /// Every mailbox this phone reads in the coming week.
-    fn push_queues(&self, now: u64) -> Vec<QueueId> {
+    /// Every mailbox this phone reads in the coming week, with the keys
+    /// that claim them.
+    fn push_queues(&self, now: u64) -> Vec<QueueSecret> {
         let today = epoch_of(now);
         let days = today..today + REGISTER_DAYS_AHEAD;
         let mut queues = Vec::new();
         for session in self.sessions.values() {
             for epoch in days.clone() {
-                queues.push(session.established.recv_queue.for_epoch(epoch).queue_id());
+                queues.push(session.established.recv_queue.for_epoch(epoch));
             }
             if let Some(standby) = &session.standby {
                 for epoch in days.clone() {
-                    queues.push(standby.established.recv_queue.for_epoch(epoch).queue_id());
+                    queues.push(standby.established.recv_queue.for_epoch(epoch));
                 }
             }
         }
         for invite in self.pending_invites.values() {
-            queues.push(invite.intro_queue.queue_id());
+            queues.push(invite.intro_queue.clone());
         }
-        queues.sort_unstable();
-        queues.dedup();
+        queues.sort_unstable_by_key(QueueSecret::queue_id);
+        queues.dedup_by_key(|q| q.queue_id());
         queues
     }
 

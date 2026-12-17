@@ -2447,3 +2447,24 @@ leaves, the call goes on with the rest.
 **Verified:** the engine's tests (`tests/group_calls.rs`) — adding, the cap,
 rosters, a leg leaving. **Not verified:** a group call between apps.
 
+**Added on 17 December, after a review of what the relay can learn:**
+
+- *A wake hint no longer marks a deposit as real.* As first built, every
+  message carried a hint — from Android too — and cover never did, so the
+  relay could tell real messages and calls from cover for everyone, undoing
+  much of D-048. Now one cover deposit in 12 carries a message hint and one
+  in 600 a call hint, into cover mailboxes no phone registers: hundreds of
+  hinted cover deposits an hour per client against a handful of real ones.
+  A hinted deposit into a registered mailbox is still known to be real; that
+  is the iPhone cost already stated above.
+- *A registration proves it owns each mailbox* (registration version 2). Each
+  mailbox comes with its retrieval public key and a signature over the
+  phone's tokens with its retrieval key, checked statelessly as a collection
+  is (PROTOCOL §4.2). Before, anyone who knew a mailbox's address — the
+  contact who deposits there — could have moved its pushes to their own
+  phone, silencing the owner's notifications. No build that registered with
+  version 1 was released.
+- *Tor and the relay no longer run as root* in the relay's container: Tor as
+  `debian-tor`, the relay as `void`, both through `setpriv` with no
+  capabilities. The entrypoint keeps root only to hand the volume to them.
+

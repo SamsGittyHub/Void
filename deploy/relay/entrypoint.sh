@@ -6,7 +6,17 @@ set -euo pipefail
 
 DATA="${VOID_DATA_DIR:-/data}"
 mkdir -p "$DATA/hs" "$DATA/tor"
-chmod 700 "$DATA" "$DATA/hs" "$DATA/tor"
+# Nothing runs as root past this point. The volume comes up owned by root,
+# and earlier deployments ran everything as root, so ownership is set again
+# on every start: Tor's key and state to Tor, the rest (the snapshot) to the
+# relay. debian-tor needs to pass through $DATA but not to read it.
+chown void:void "$DATA"
+chmod 711 "$DATA"
+chown -R debian-tor:debian-tor "$DATA/hs" "$DATA/tor"
+chmod 700 "$DATA/hs" "$DATA/tor"
+find "$DATA" -maxdepth 1 -name 'relay.snapshot*' -exec chown void:void {} +
+as_tor=(setpriv --reuid=debian-tor --regid=debian-tor --init-groups --inh-caps=-all --bounding-set=-all)
+as_relay=(setpriv --reuid=void --regid=void --init-groups --inh-caps=-all --bounding-set=-all)
 
 cat > /tmp/torrc <<TORRC
 SocksPort 0
@@ -16,11 +26,11 @@ HiddenServicePort 9443 127.0.0.1:9443
 Log notice stdout
 TORRC
 
-tor -f /tmp/torrc &
+"${as_tor[@]}" tor -f /tmp/torrc &
 tor_pid=$!
 # void-relayd writes its progress to stderr, which Railway shows as errors:
 # send it to stdout. A relay that fails still stops the container below.
-void-relayd --listen 127.0.0.1:9443 --state "$DATA/relay.snapshot" 2>&1 &
+"${as_relay[@]}" void-relayd --listen 127.0.0.1:9443 --state "$DATA/relay.snapshot" 2>&1 &
 relay_pid=$!
 
 # The address is the relay's public key, and nothing secret: it goes in the
